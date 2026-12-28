@@ -2201,8 +2201,20 @@ fn netrc_no_netrc_ask_password_and_use_askpass() {
     assert!(!String::from_utf8_lossy(&err_ask).contains("AskStdinPass!2"));
 
     // 3. `--use-askpass=helper.cmd` & `WGET_ASKPASS` env fallback & missing -> exit 2!
-    let askpass_script = sbx.work_dir().join("askpass_helper.cmd");
-    fs::write(&askpass_script, "@echo off\r\necho AskPassCmd!3\r\n").unwrap();
+    #[cfg(windows)]
+    let askpass_script = {
+        let path = sbx.work_dir().join("askpass_helper.cmd");
+        fs::write(&path, "@echo off\r\necho AskPassCmd!3\r\n").unwrap();
+        path
+    };
+    #[cfg(unix)]
+    let askpass_script = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = sbx.work_dir().join("askpass_helper.sh");
+        fs::write(&path, "#!/bin/sh\nprintf '%s\\n' 'AskPassCmd!3'\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
 
     let r_ap_explicit = sbx.run_command(
         wget_exe(),

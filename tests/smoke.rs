@@ -79,6 +79,11 @@ fn version_outputs_rwget_and_exits_zero() {
             stdout.contains(&format!("rwget {}", env!("CARGO_PKG_VERSION"))),
             "stdout must identify rwget version: {stdout:?}"
         );
+        assert!(stdout.contains(&format!(
+            "{} {}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )));
         assert!(
             !stdout.starts_with("GNU Wget"),
             "stdout must not claim to be GNU Wget: {stdout:?}"

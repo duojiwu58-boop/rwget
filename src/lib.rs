@@ -1,4 +1,4 @@
-//! Core library entrypoint for `rwget`, a Windows x64 Rust rewrite of Wget.
+//! Core library entrypoint for `rwget`, a Rust rewrite of Wget.
 
 pub mod auth;
 pub mod batch;
@@ -629,7 +629,9 @@ fn filter_short_cluster_for_background(
 fn write_version<W: Write>(stdout: &mut W) -> WgetExitCode {
     let result = writeln!(
         stdout,
-        "rwget {VERSION}\nRust rewrite of Wget for Windows x64 (not an official GNU Wget release)."
+        "rwget {VERSION}\nRust rewrite of Wget for {} {} (not an official GNU Wget release).",
+        std::env::consts::OS,
+        std::env::consts::ARCH
     );
     if result.is_ok() {
         WgetExitCode::Ok
