@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "id": "ftp_socks5_rejected",
+  "description": "FTP and FTPS targets configured with a socks5:// or socks5h:// proxy fail immediately with ServerError (8) and zero connections.",
+  "reference_wget_version": "GNU Wget 1.20.3 (patched-socks5h)",
+  "reference_binary_sha256": "b102715f6fc11e8d6f5d1da91a737afffaf612205f1c9195cd52d56a63430085",
+  "scenarios": [
+    {
+      "name": "ftp_socks5h_rejected",
+      "description": "ftp:// with ftp_proxy=socks5h:// fails with ServerError (8), zero proxy connections, zero FTP connections, and zero files.",
+      "exit_code": 8,
+      "stdout_empty": true,
+      "stderr_non_empty": true,
+      "expected_file": null,
+      "expected_file_len": null,
+      "expected_file_sha256": null,
+      "expected_work_file_count": 0,
+      "expected_origin_requests": 0,
+      "expected_origin_method": null,
+      "expected_origin_target": null,
+      "expected_proxy_requests": 0,
+      "expected_socks5": null
+    }
+  ]
+}

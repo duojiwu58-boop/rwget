@@ -1,0 +1,216 @@
+# rwget usage guide
+
+[English overview](../README.md) · [简体中文](../README.zh-CN.md) · [Compatibility matrix](compatibility.md)
+
+## Prerequisites & Building on Windows (GNU Toolchain)
+
+### Prerequisites
+
+1. **PowerShell 7+** (`pwsh.exe`).
+2. **Rust GNU toolchain `1.97.1-x86_64-pc-windows-gnu`** — automatically selected by [rust-toolchain.toml](../rust-toolchain.toml) inside this repository without changing your global `rustup default`.
+3. **MinGW-w64 `x86_64` tools (`gcc.exe`, `dlltool.exe`) on `PATH`** — required during compilation of native/assembly components in `ring` and `windows-sys` on the `x86_64-pc-windows-gnu` target. You can prepend your MinGW `bin` folder to the current PowerShell session only:
+
+   ```powershell
+   $env:PATH = "<path-to-mingw64>\bin;$env:PATH"
+   ```
+
+4. *(Optional, only when fetching uncached crates from crates.io)* Set session-scoped proxy variables before running Cargo. Do **not** persist proxy variables globally; automated tests isolate child processes from host proxy settings.
+
+   ```powershell
+   $env:HTTP_PROXY = 'http://127.0.0.1:1080'
+   $env:HTTPS_PROXY = $env:HTTP_PROXY
+   $env:NO_PROXY = 'localhost,127.0.0.1,::1'
+   ```
+
+### Build, Test, Package & Verify (Offline `--locked`)
+
+Once crates are cached, all verification and packaging steps run 100% offline:
+
+```powershell
+# Format, lint, and full offline test suite
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+
+# Build release binary and stage dist\wget.exe, dist\wget-socks5h.exe, dist\SHA256SUMS.txt
+.\scripts\package.ps1
+
+# Verify hashes, PE32+ x64 system-DLL-only imports, and standalone EXE behavior under stripped PATH
+.\scripts\verify.ps1
+```
+
+`scripts/package.ps1` discovers the compiled `wget.exe` path from Cargo's JSON artifact messages, so it works transparently with default `target\release\wget.exe`, custom `CARGO_TARGET_DIR`, or an explicit `-Target` triple (as well as `-SkipBuild -BinaryPath <path>`). `scripts/verify.ps1` parses PE32+ import tables directly (cross-checking with `objdump` if available on `PATH` or `$env:OBJDUMP`) and runs both executables from an isolated temporary copy with `PATH` stripped to Windows system directories.
+
+> **Note for non-ASCII source paths on MinGW-w64**: `rwget` builds and tests cleanly when the source directory contains spaces or non-ASCII (e.g., Chinese) characters, provided `CARGO_TARGET_DIR` points to an ASCII path (spaces in `CARGO_TARGET_DIR` are supported). MinGW Binutils `ld.exe` uses the legacy Windows ANSI codepage when opening object/archive paths passed by `rustc`, so setting `$env:CARGO_TARGET_DIR` to an ASCII folder avoids linker lookup failures if your checkout lives under a non-ASCII directory.
+
+---
+
+## Usage Examples
+
+### Direct HTTPS Downloads
+
+`rwget` verifies TLS certificates against the Windows system root certificate store by default.
+
+**PowerShell** (invoke `wget.exe` or `wget-socks5h.exe` explicitly to bypass the `wget` alias in Windows PowerShell 5.1):
+
+```powershell
+.\dist\wget.exe https://example.com/archive.tar.gz
+.\dist\wget-socks5h.exe -O archive.tar.gz https://example.com/archive.tar.gz
+```
+
+**Command Prompt (CMD)**:
+
+```bat
+dist\wget.exe https://example.com/archive.tar.gz
+dist\wget.exe -P downloads https://example.com/archive.tar.gz
+```
+
+### Configuration Files (`wget.ini`, `.wgetrc`, `WGETRC`, `--no-config`, `-e`)
+
+Unless `--no-config` or `--config=FILE` is passed, `rwget` loads configuration in Windows Wget precedence order:
+
+1. `SYSTEM_WGETRC` (if set and existing), followed by **at most one** user config file:
+   1. `WGETRC` environment variable (if set and non-empty; a missing/unreadable explicit `WGETRC` exits `1`).
+   2. `<home_dir>\.wgetrc` (resolving `HOME`, then `USERPROFILE`, then `HOMEDRIVE`+`HOMEPATH`, then executable directory).
+   3. `<exe_dir>\wget.ini` placed next to `wget.exe` / `wget-socks5h.exe` (discovered regardless of current working directory).
+
+Example sibling `wget.ini` next to `wget.exe`:
+
+```ini
+use_proxy = on
+http_proxy = socks5h://127.0.0.1:1080
+https_proxy = socks5h://127.0.0.1:1080
+no_proxy = localhost,127.0.0.1,::1,.corp.local
+```
+
+One-off overrides with `--no-config`, `--config`, or `-e` (applied strictly in argument order):
+
+```powershell
+# Ignore all config files (environment proxies still apply unless --no-proxy is given)
+.\dist\wget.exe --no-config --no-proxy https://example.com/file.bin
+
+# Load an explicit config file only (missing or malformed file exits 2)
+.\dist\wget.exe --config=.\my-wget.ini https://example.com/file.bin
+
+# Override directives inline
+.\dist\wget.exe --no-config -e use_proxy=on -e https_proxy=socks5h://127.0.0.1:1080 https://example.com/file.bin
+```
+
+### HTTP, SOCKS5, and SOCKS5H Proxies
+
+- `http://host:port` — HTTP forward proxy for HTTP targets and `CONNECT` tunneling for HTTPS targets.
+- `socks5://host[:port]` (default port `1080`) — **local DNS resolution** (`ATYP=0x01`/`0x04` sent to proxy; TLS SNI & hostname check remain anchored to the original hostname).
+- `socks5h://host[:port]` (default port `1080`) — **remote proxy DNS resolution** (zero local DNS lookup for the target host; hostname sent to proxy via `ATYP=0x03`).
+- Failed proxy handshakes or rejections **never** silently fall back to a direct connection.
+
+**PowerShell**:
+
+```powershell
+# HTTP proxy
+.\dist\wget.exe --no-config -e use_proxy=on -e https_proxy=http://127.0.0.1:1080 https://example.com/file.zip
+
+# SOCKS5 (local DNS)
+.\dist\wget.exe --no-config -e use_proxy=on -e https_proxy=socks5://127.0.0.1:1080 https://example.com/file.zip
+
+# SOCKS5H (remote proxy DNS) using a local proxy
+.\dist\wget.exe --no-config -e use_proxy=on -e https_proxy=socks5h://127.0.0.1:1080 https://example.com/file.zip
+```
+
+**Command Prompt (CMD)**:
+
+```bat
+set https_proxy=socks5h://127.0.0.1:1080
+dist\wget.exe --no-config https://example.com/file.zip
+
+rem Bypass proxy for a single command:
+dist\wget.exe --no-proxy https://example.com/file.zip
+```
+
+### Output Files, Standard Output, and Safe Resume (`-O`, `-O -`, `-c`)
+
+```powershell
+# Save to explicit file (written to a same-directory temp file and committed atomically)
+.\dist\wget.exe -O release.zip https://example.com/release.zip
+
+# Stream raw payload bytes to stdout (logs/errors go strictly to stderr; -q silences stderr)
+.\dist\wget.exe -qO- https://example.com/data.json
+
+# Safe resume with Range + If-Range validation, retries, timeouts, and rate limit
+.\dist\wget.exe -c -t 5 -T 30 --limit-rate=500k -O large.bin https://example.com/large.bin
+```
+
+### Cookies, Batch Input, POST, Compression, and Custom CA
+
+```powershell
+# Save and reuse Netscape cookies (with built-in Mozilla Public Suffix List enforcement)
+.\dist\wget.exe --save-cookies=cookies.txt --keep-session-cookies https://example.com/login
+.\dist\wget.exe --load-cookies=cookies.txt https://example.com/protected/file.bin
+
+# Sequential batch download from a file or stdin
+.\dist\wget.exe -i urls.txt -P downloads
+Get-Content urls.txt | .\dist\wget.exe -i - -P downloads
+
+# POST form data or file payload, optional gzip/deflate decoding, and custom PEM CA bundle
+.\dist\wget.exe --post-data="key=value" --compression=auto --ca-certificate=.\corp-ca.pem https://api.example.com/submit
+```
+
+### FTP / FTPS, Recursive Mirroring, and WARC/1.0 Archiving
+
+```powershell
+# Passive FTP and explicit FTPS (SOCKS5/5H proxies are rejected with exit 8 for FTP/FTPS)
+.\dist\wget.exe ftp://files.example.com/pub/release.bin
+.\dist\wget.exe --ftps-implicit --ca-certificate=.\corp-ca.pem ftps://files.example.com:990/pub/release.bin
+
+# Recursive site mirror with page requisites, robots.txt, and offline relative link conversion
+.\dist\wget.exe -r -l 2 -p -k -K -np -E https://docs.example.com/guide/
+
+# WARC/1.0 multi-member gzip archiving with CDX index and deduplication
+.\dist\wget.exe --warc-file=capture --warc-cdx --warc-header="operator: local" https://example.com/
+.\dist\wget.exe --warc-file=capture-2 --warc-dedup=capture.cdx https://example.com/
+
+# Timestamping, custom HTTP methods, mTLS, and SPKI public-key pinning
+.\dist\wget.exe -N --trust-server-names --content-disposition https://example.com/latest
+.\dist\wget.exe --method=PUT --body-data='{"ok":true}' --save-headers https://api.example.com/item
+.\dist\wget.exe --certificate=.\client.pem --private-key=.\client.key --pinnedpubkey="sha256//..." https://mtls.example.com/
+```
+
+---
+
+## Coverage and known differences
+
+`rwget` covers the M0–M8 roadmap for Windows x64 (without claiming unverified 100% parity across every edge case of upstream GNU Wget):
+
+- **Transport & TLS**: Streaming HTTP/HTTPS via `reqwest`/`tokio`/`rustls` (`ring`), Windows native root CA store, custom `--ca-certificate`, HTTP forward/CONNECT, `socks5://` and `socks5h://` (unauthenticated & username/password, zero direct fallback), and standard Wget exit codes `0..=8`.
+- **CLI & Config**: Ordered GNU-Wget-compatible argument parsing, `--config`/`--no-config`/`-e`, `SYSTEM_WGETRC`/`WGETRC`/`$HOME\.wgetrc`/`<exe_dir>\wget.ini`, per-hop proxy routing, `no_proxy`, and secret redaction across logs/errors/WARC (including bundled `-qe` clusters and URL passwords containing spaces).
+- **Core Download & Output**: Redirect chains with `--max-redirect` and cross-origin credential stripping, Windows-safe naming & reserved device-name protection, atomic file commits, `-O`, `-O -`, `-P`, `-nc`, `--spider`, `-q`/`-v`/`-nv`, `--header`, `-U`, and `--referer`.
+- **Resume, Retries & Limits**: Safe `-c` resume (`Range` + RFC 9110 `If-Range`, sidecar `.rwget.part`/`.rwget.state`, strict `206`/`200`/`416` validation with pre-write `ETag`/`Last-Modified` conflict rejection, `-N -c` `HEAD` splicing protection), `-t`, `--waitretry`, `--retry-connrefused`, `--retry-on-http-error`, `-T`/`--dns-timeout`/`--connect-timeout`/`--read-timeout`, and `--limit-rate`.
+- **Web & Batch Features**: Session & Netscape cookies with static Mozilla PSL rejection, UTS #46 IDNA / Unicode paths, HSTS cache & upgrades, origin Basic & Digest (MD5/SHA-256) auth isolated from proxy credentials, `--post-data`/`--post-file`, `--compression`, and `-i` sequential batch downloads.
+- **Standalone Packaging**: Reproducible `scripts/package.ps1` and offline `scripts/verify.ps1` producing identical `wget.exe` and `wget-socks5h.exe` with Windows system DLLs only.
+- **FTP / FTPS**: Async FTP/FTPS (`PASV`/`EPSV`/`PORT`/`EPRT`, Unix/ISO/DOS listing & safe HTML index, `--no-remove-listing`, globbing/`--no-glob`/`--ignore-case`/`--retr-symlinks`/`--preserve-permissions`, `-N`/`-m` timestamping via UTC `LIST` + RFC 3659 `MDTM` & `--use-server-timestamps`, safe `-c` resume with `SIZE`/`MDTM`/over-delivery checks, explicit & implicit FTPS with `PBSZ`/`PROT P/C` & `--ftps-resume-ssl`, HTTP forward proxy with `-N`/WARC/headers, and strict exit-8 rejection of SOCKS5/5H proxies across direct, glob, recursive `LIST`, and `--follow-ftp`).
+- **Recursive Mirroring & Offline Conversion**: BFS crawling with cycle deduplication, `-r`/`-l`/`-m`/`-p`/`-k`/`-K`/`--convert-file-only`/`-E`, `robots.txt` (in-memory under `--spider`/`--delete-after`/`-nc`/read-only) & `<meta name="robots" content="nofollow">`, HTML/CSS byte-span extraction, `-A`/`-R`/`--accept-regex`/`--reject-regex`/`-D`/`--exclude-domains`/`-H`/`-L`/`-np`/`-I`/`-X`/`--https-only`/`--follow-ftp`/`--rejected-log`, directory layout controls (`-nd`/`-x`/`-nH`/`--protocol-directories`/`--cut-dirs`), safe `--delete-after` (preserving skipped files and pre-existing directories), zero-disk recursive `--spider`, `-i -F -B`, and recursive FTP with timestamping.
+- **WARC/1.0 & Remaining Options**: ISO 28500 WARC/1.0 (multi-member GZIP or plain `.warc`, unbounded streaming capture of large redirect/error/chunked responses, `WARC-Truncated` on disconnect/timeout/partial, `--warc-max-size` rotation keeping request+response paired, `--warc-cdx` with whitespace escaping & redirect redaction, `--warc-dedup` revisit records excluding truncated/bodiless/`206`, deferred non-orphan requests, SHA-1 base32 digests, metadata & log archiving), HTTP & FTP `-N` timestamping, `--trust-server-names`, `--content-disposition`, `--content-on-error`, `--save-headers`, `--backups`, `--unlink`, `--method` (including RFC 9110 bodiless `--method=HEAD`, `204`, and `304`), `--body-data`/`--body-file`, `--start-pos` (streaming `200 OK` prefix skip & absolute-offset retry), `-o`/`-a`/`-d`/`-b`/`-S`/`--progress`/`--show-progress`/`--report-speed` (HTTP/HTTPS), `-w`/`--random-wait`/`-Q`/`--bind-address`/`--no-dns-cache`/`-4`/`-6`/`--prefer-family`, `.netrc`/`--ask-password`/`--use-askpass`, and unified Rustls advanced TLS (`--certificate`/`--private-key`, `--ca-directory`, `--crl-file`, `--pinnedpubkey`, `--secure-protocol`, `--ciphers`).
+
+### Key Intentional Safety Differences & Compatibility Boundaries vs C Wget 1.20.3
+
+- **`-O FILE` atomic commit**: `rwget` streams to an exclusive same-directory temp file after a `2xx` response and replaces the target only upon complete write, preserving existing files on `404` or interrupted transfers (C Wget truncates before connecting).
+- **Safe `-c` resume & anti-splicing**: Interrupted `-c` transfers persist to `<target>.rwget.part` and redacted `<target>.rwget.state` so partial downloads never masquerade as complete files; conflicting `206` `ETag`/`Last-Modified` validators or FTP `SIZE`/`MDTM` mismatches/over-delivery abort safely (`8`) before writing; `200 OK` restarts cleanly from byte 0; `416` commits only when length and a strong validator match; `-N -c` performs `HEAD` verification before resuming; oversized local files under FTP `-c` fail safely (`8`).
+- **Safe `--delete-after` & `-A`/`-R` filtering**: `rwget` only deletes files created or replaced by the current run and never deletes skipped pre-existing files (HTTP `304`, `HEAD` match, `-nc`, FTP `-N`/`-m` skips, already-complete `-c` files, or pre-existing `robots.txt`) or pre-existing directories. Cleanup only prunes empty directories created by the current batch below the output root.
+- **`--start-pos` & bodiless `HEAD`/`204`/`304`**: `--start-pos` stream-skips `200 OK` prefixes in O(1) memory, retries from `start_pos + bytes_written`, warns and disables `-c` when combined, and returns explicit exit `8` on initial `416` (instead of C Wget's `"already fully retrieved"` exit `0`). `--method=HEAD` and `204` honor RFC 9110 bodiless semantics with zero retries and no file creation (while allowing `--method=HEAD --warc-file`).
+- **`-nc` with existing `-O FILE`**: Skips without network traffic and exits `0` uniformly (C Wget exits `1` for `-nc -O <existing>`).
+- **Missing `-i FILE` and invalid `--ca-certificate`**: Fail explicitly (`3` for unreadable files, `5` for invalid/empty PEM) instead of succeeding silently or failing only mid-handshake.
+- **Cookies & HSTS**: Follows RFC 6265 cookie matching (without C Wget's non-80/443 port suffix restriction) with built-in Mozilla PSL; persists HSTS file clears when `max-age=0` removes the last entry.
+- **Modern TLS & Windows safety**: Rustls enforces TLS 1.2+ (explicitly rejecting deprecated `SSLv2`/`SSLv3`/`TLSv1`/`TLSv1_1` with exit `5`), `--random-file` uses the OS CSPRNG (`ring::rand::SystemRandom`), `--no-retr-symlinks` safely skips remote symlinks on Windows, `--preserve-permissions` reflects owner-write via NTFS read-only, and Windows illegal/control characters, traversal, and reserved device names (`CON`, `NUL`, `COM1`..`LPT9`) are always neutralized regardless of `--restrict-file-names` (`unix`/`windows`/`nocontrol`).
+- With `-N -c`, HTTP and FTP over HTTP omit the automatic `If-Modified-Since` header when a successful `HEAD` indicates a download is needed. Direct FTP timestamp checks require both size and modification time to skip a file or reuse staged bytes.
+- **Exact binary WARC framing**: `rwget` writes WARC temp files and volumes in binary mode with exact ISO 28500 `Content-Length`, unbounded streaming capture of redirects and error responses, `WARC-Truncated` on incomplete captures, escaped/redacted CDX rows, and non-orphan request/response pairing. A complete `206` segment can be followed by another request without a truncation marker. Short bodies under `--ignore-length` remain excluded from deduplication. WARC, CDX, and `-S` output strip credentials from redirect locations.
+- **Compatibility-bounded flags**: `--local-encoding` / `--remote-encoding` validate names and pass UTF-8 through (emitting a non-quiet warning when non-UTF-8 is requested, without `iconv` transcoding); `--regex-type` accepts `posix`/`pcre` on the same linear-time Rust `regex` engine; `--progress`/`--show-progress`/`--report-speed` apply to HTTP/HTTPS summary output (`bar:force`/`bar:noscroll` accepted for compatibility).
+
+See [docs/compatibility.md](compatibility.md) for the complete 151-option compatibility matrix, frozen C reference baselines, and detailed behavior notes.
+
+---
+
+## Safe Rollback
+
+`rwget` is built and packaged strictly inside this repository (`dist\`) and does **not** overwrite your existing C `wget.exe`, alter user/system `PATH`, edit your `.wgetrc`/`wget.ini`, or touch Windows certificate stores.
+
+- If you test `rwget` by placing `dist\wget.exe` or `dist\wget-socks5h.exe` in a separate folder (or invoking it by full path), your original C `wget.exe` remains completely untouched and immediately runnable from its original path.
+- If you later choose to deploy `rwget` into a tools directory, keep a backup copy of your previous `wget.exe` (e.g., `wget-c-1.20.3.exe`) so rolling back is a single file restore.

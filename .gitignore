@@ -1,0 +1,18 @@
+/target/
+/dist/
+
+# Local development notes, credentials and download state
+/.agent/
+/.env
+/.wgetrc
+/wget.ini
+/.netrc
+/_netrc
+/.wget-hsts
+/wget-log*
+/cookies.txt
+*.rwget.part
+*.rwget.state
+*.warc
+*.warc.gz
+*.cdx

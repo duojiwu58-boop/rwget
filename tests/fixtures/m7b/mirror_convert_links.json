@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "id": "mirror_convert_links",
+  "description": "Recursive retrieval with -r -l 1 -k rewrites downloaded links to relative local paths preserving fragments and converts non-downloaded relative links to complete URLs.",
+  "reference_wget_version": "GNU Wget 1.20.3 (patched-socks5h)",
+  "reference_binary_sha256": "b102715f6fc11e8d6f5d1da91a737afffaf612205f1c9195cd52d56a63430085",
+  "scenarios": [
+    {
+      "name": "mirror_convert_links",
+      "description": "index.html -> sub/page.html#sec and sub/page.html -> ../index.html are converted locally while depth-2 deep.html becomes an absolute remote URL.",
+      "exit_code": 0,
+      "stdout_empty": true,
+      "stderr_non_empty": true,
+      "expected_relative_files": [
+        "{HOSTPORT}/index.html",
+        "{HOSTPORT}/sub/page.html"
+      ],
+      "expected_requested_paths": [
+        "/index.html",
+        "/robots.txt",
+        "/sub/page.html"
+      ],
+      "expected_forbidden_paths": [
+        "/sub/deep.html"
+      ],
+      "expected_link_assertions": [
+        {
+          "file": "{HOSTPORT}/index.html",
+          "must_contain": [
+            "href=\"sub/page.html#sec\""
+          ],
+          "must_not_contain": [
+            "href=\"/sub/page.html#sec\""
+          ]
+        },
+        {
+          "file": "{HOSTPORT}/sub/page.html",
+          "must_contain": [
+            "href=\"../index.html\"",
+            "href=\"http://127.0.0.1:{PORT}/sub/deep.html\""
+          ],
+          "must_not_contain": [
+            "href=\"/index.html\"",
+            "href=\"deep.html\""
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "id": "method_content_headers",
+  "description": "HTTP scripting options: --method=PUT --body-data sends PUT request body, --save-headers prepends HTTP response status and headers, and --content-on-error saves 404 body while returning ServerError (exit 8).",
+  "reference_wget_version": "GNU Wget 1.20.3 (patched-socks5h)",
+  "reference_binary_sha256": "b102715f6fc11e8d6f5d1da91a737afffaf612205f1c9195cd52d56a63430085",
+  "scenarios": [
+    {
+      "name": "method_put_with_save_headers",
+      "description": "--method=PUT --body-data=hello=world --save-headers sends PUT body and prepends HTTP/1.1 200 OK header block before response payload.",
+      "exit_code": 0,
+      "stdout_empty": true,
+      "stderr_non_empty": true,
+      "expected_warc_record_types": [],
+      "expected_payload_sha1_base32": null,
+      "expected_http_method": "PUT",
+      "expected_header_seen": null,
+      "expected_saved_file": "put_out.txt",
+      "expected_file_must_contain": [
+        "HTTP/1.1 200 OK",
+        "X-Echo-Method: PUT",
+        "put-body-ok:hello=world"
+      ],
+      "expected_file_exact": null
+    },
+    {
+      "name": "content_on_error_404_saves_body_exits_8",
+      "description": "--content-on-error on HTTP 404 saves the error response body to disk while still exiting with ServerError (8).",
+      "exit_code": 8,
+      "stdout_empty": true,
+      "stderr_non_empty": true,
+      "expected_warc_record_types": [],
+      "expected_payload_sha1_base32": null,
+      "expected_http_method": "GET",
+      "expected_header_seen": null,
+      "expected_saved_file": "err_404.txt",
+      "expected_file_must_contain": [
+        "custom-404-error-body"
+      ],
+      "expected_file_exact": "custom-404-error-body"
+    }
+  ]
+}

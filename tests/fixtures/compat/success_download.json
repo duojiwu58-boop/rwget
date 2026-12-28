@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "id": "success_download",
+  "description": "Direct HTTP GET of a 4096-byte non-ASCII binary payload from a local loopback origin server.",
+  "reference_wget_version": "GNU Wget 1.20.3 (patched-socks5h)",
+  "reference_binary_sha256": "b102715f6fc11e8d6f5d1da91a737afffaf612205f1c9195cd52d56a63430085",
+  "scenarios": [
+    {
+      "name": "success_download",
+      "description": "HTTP 200 GET /payload.bin saves payload.bin verbatim with exit code 0, empty stdout, and 1 origin request.",
+      "exit_code": 0,
+      "stdout_empty": true,
+      "stderr_non_empty": true,
+      "expected_file": "payload.bin",
+      "expected_file_len": 4096,
+      "expected_file_sha256": "8ef1b9e7ba9144439aaa6df053dc1992ae08e0abbf84441bb411497b6e617574",
+      "expected_work_file_count": 1,
+      "expected_origin_requests": 1,
+      "expected_origin_method": "GET",
+      "expected_origin_target": "/payload.bin",
+      "expected_proxy_requests": null,
+      "expected_socks5": null
+    }
+  ]
+}

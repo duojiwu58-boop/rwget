@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "id": "ftp_not_found",
+  "description": "FTP RETR for a missing remote file returning 550 File not found exits with ServerError (8) and writes no files.",
+  "reference_wget_version": "GNU Wget 1.20.3 (patched-socks5h)",
+  "reference_binary_sha256": "b102715f6fc11e8d6f5d1da91a737afffaf612205f1c9195cd52d56a63430085",
+  "scenarios": [
+    {
+      "name": "ftp_not_found",
+      "description": "FTP 550 on RETR /pub/missing.bin exits with ServerError (8), leaves stdout empty, and creates zero files.",
+      "exit_code": 8,
+      "stdout_empty": true,
+      "stderr_non_empty": true,
+      "expected_file": null,
+      "expected_file_len": null,
+      "expected_file_sha256": null,
+      "expected_work_file_count": 0,
+      "expected_origin_requests": 1,
+      "expected_origin_method": "RETR",
+      "expected_origin_target": "/pub/missing.bin",
+      "expected_proxy_requests": null,
+      "expected_socks5": null
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "id": "timestamping_304",
+  "description": "Timestamping (-N) against an existing local file sends If-Modified-Since, handles 304 Not Modified by keeping the existing local file untouched, and exits 0.",
+  "reference_wget_version": "GNU Wget 1.20.3 (patched-socks5h)",
+  "reference_binary_sha256": "b102715f6fc11e8d6f5d1da91a737afffaf612205f1c9195cd52d56a63430085",
+  "scenarios": [
+    {
+      "name": "timestamping_ims_304_keeps_file",
+      "description": "Existing local report.txt triggers If-Modified-Since header; server replies 304 Not Modified; local file bytes remain untouched and exit code is 0.",
+      "exit_code": 0,
+      "stdout_empty": true,
+      "stderr_non_empty": true,
+      "expected_warc_record_types": [],
+      "expected_payload_sha1_base32": null,
+      "expected_http_method": "GET",
+      "expected_header_seen": "if-modified-since",
+      "expected_saved_file": "report.txt",
+      "expected_file_must_contain": [
+        "existing-local-content"
+      ],
+      "expected_file_exact": "existing-local-content"
+    }
+  ]
+}

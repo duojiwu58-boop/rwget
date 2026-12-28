@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "id": "mirror_cycle_site",
+  "description": "Recursive retrieval (-r) of a cyclic 3-page site (index.html <-> a.html <-> b.html plus self-link) terminates with exact bounded request set and local directory tree.",
+  "reference_wget_version": "GNU Wget 1.20.3 (patched-socks5h)",
+  "reference_binary_sha256": "b102715f6fc11e8d6f5d1da91a737afffaf612205f1c9195cd52d56a63430085",
+  "scenarios": [
+    {
+      "name": "mirror_cycle_site",
+      "description": "Cyclic HTML site fetched with -r terminates cleanly with exit 0, fetching each page exactly once plus one /robots.txt probe.",
+      "exit_code": 0,
+      "stdout_empty": true,
+      "stderr_non_empty": true,
+      "expected_relative_files": [
+        "{HOSTPORT}/a.html",
+        "{HOSTPORT}/b.html",
+        "{HOSTPORT}/index.html"
+      ],
+      "expected_requested_paths": [
+        "/a.html",
+        "/b.html",
+        "/index.html",
+        "/robots.txt"
+      ],
+      "expected_forbidden_paths": [],
+      "expected_link_assertions": []
+    }
+  ]
+}

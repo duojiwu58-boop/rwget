@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "id": "ftp_resume",
+  "description": "FTP -c resume sends REST N from an existing partial prefix and completes a byte-identical 4096-byte payload.bin.",
+  "reference_wget_version": "GNU Wget 1.20.3 (patched-socks5h)",
+  "reference_binary_sha256": "b102715f6fc11e8d6f5d1da91a737afffaf612205f1c9195cd52d56a63430085",
+  "scenarios": [
+    {
+      "name": "ftp_resume",
+      "description": "Resuming an existing 1536-byte prefix via -c sends REST 1536 and yields complete 4096-byte payload.bin with exit code 0.",
+      "exit_code": 0,
+      "stdout_empty": true,
+      "stderr_non_empty": true,
+      "expected_file": "payload.bin",
+      "expected_file_len": 4096,
+      "expected_file_sha256": "8ef1b9e7ba9144439aaa6df053dc1992ae08e0abbf84441bb411497b6e617574",
+      "expected_work_file_count": 1,
+      "expected_origin_requests": 1,
+      "expected_origin_method": "RETR",
+      "expected_origin_target": "/pub/payload.bin",
+      "expected_proxy_requests": null,
+      "expected_socks5": null
+    }
+  ]
+}

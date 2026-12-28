@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "id": "invalid_option",
+  "description": "Invocation with an unrecognized long command-line option (--no-such-flag).",
+  "reference_wget_version": "GNU Wget 1.20.3 (patched-socks5h)",
+  "reference_binary_sha256": "b102715f6fc11e8d6f5d1da91a737afffaf612205f1c9195cd52d56a63430085",
+  "scenarios": [
+    {
+      "name": "invalid_option",
+      "description": "Unknown CLI option --no-such-flag exits with ParseError (2), writes usage error to stderr, leaves stdout empty, and creates no files.",
+      "exit_code": 2,
+      "stdout_empty": true,
+      "stderr_non_empty": true,
+      "expected_file": null,
+      "expected_file_len": null,
+      "expected_file_sha256": null,
+      "expected_work_file_count": 0,
+      "expected_origin_requests": 0,
+      "expected_origin_method": null,
+      "expected_origin_target": null,
+      "expected_proxy_requests": null,
+      "expected_socks5": null
+    }
+  ]
+}

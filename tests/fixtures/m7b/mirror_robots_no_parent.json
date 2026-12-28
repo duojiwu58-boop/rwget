@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "id": "mirror_robots_no_parent",
+  "description": "Recursive retrieval (-r -np) honors robots.txt Disallow rules and blocks parent-directory ascent.",
+  "reference_wget_version": "GNU Wget 1.20.3 (patched-socks5h)",
+  "reference_binary_sha256": "b102715f6fc11e8d6f5d1da91a737afffaf612205f1c9195cd52d56a63430085",
+  "scenarios": [
+    {
+      "name": "mirror_robots_no_parent",
+      "description": "Crawling /sub/index.html with -r -np downloads /sub/ok.html while never requesting /sub/secret/hidden.html (robots.txt) or /parent.html (-np).",
+      "exit_code": 0,
+      "stdout_empty": true,
+      "stderr_non_empty": true,
+      "expected_relative_files": [
+        "{HOSTPORT}/robots.txt",
+        "{HOSTPORT}/sub/index.html",
+        "{HOSTPORT}/sub/ok.html"
+      ],
+      "expected_requested_paths": [
+        "/robots.txt",
+        "/sub/index.html",
+        "/sub/ok.html"
+      ],
+      "expected_forbidden_paths": [
+        "/parent.html",
+        "/sub/secret/hidden.html"
+      ],
+      "expected_link_assertions": []
+    }
+  ]
+}

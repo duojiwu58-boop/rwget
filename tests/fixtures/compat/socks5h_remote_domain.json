@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "id": "socks5h_remote_domain",
+  "description": "HTTP download of a non-resolvable .invalid domain via socks5h:// proving remote DNS resolution (ATYP=0x03) and verbatim payload transfer.",
+  "reference_wget_version": "GNU Wget 1.20.3 (patched-socks5h)",
+  "reference_binary_sha256": "b102715f6fc11e8d6f5d1da91a737afffaf612205f1c9195cd52d56a63430085",
+  "scenarios": [
+    {
+      "name": "socks5h_remote_domain",
+      "description": "socks5h:// sends ATYP=0x03 target download.invalid:80, proxy maps it to local HTTP origin, payload.bin matches SHA-256 verbatim, exit code 0.",
+      "exit_code": 0,
+      "stdout_empty": true,
+      "stderr_non_empty": true,
+      "expected_file": "payload.bin",
+      "expected_file_len": 4096,
+      "expected_file_sha256": "8ef1b9e7ba9144439aaa6df053dc1992ae08e0abbf84441bb411497b6e617574",
+      "expected_work_file_count": 1,
+      "expected_origin_requests": 1,
+      "expected_origin_method": "GET",
+      "expected_origin_target": "/payload.bin",
+      "expected_proxy_requests": 1,
+      "expected_socks5": {
+        "greeting_methods": [0],
+        "selected_method": 0,
+        "auth_attempted": false,
+        "auth_succeeded": null,
+        "command": 1,
+        "atyp": 3,
+        "target_host": "download.invalid",
+        "target_port": 80,
+        "reply_code": 0
+      }
+    }
+  ]
+}

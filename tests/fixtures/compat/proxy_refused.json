@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "id": "proxy_refused",
+  "description": "Proxy refusal cases distinguishing HTTP proxy rejection (ServerError 8) from SOCKS5 connect refusal and handshake drop (NetworkError 4) with zero origin hits.",
+  "reference_wget_version": "GNU Wget 1.20.3 (patched-socks5h)",
+  "reference_binary_sha256": "b102715f6fc11e8d6f5d1da91a737afffaf612205f1c9195cd52d56a63430085",
+  "scenarios": [
+    {
+      "name": "http_proxy_refused_403",
+      "description": "HTTP proxy responding 403 Forbidden causes exit code ServerError (8), 1 proxy request, 0 origin requests, and no output file.",
+      "exit_code": 8,
+      "stdout_empty": true,
+      "stderr_non_empty": true,
+      "expected_file": null,
+      "expected_file_len": null,
+      "expected_file_sha256": null,
+      "expected_work_file_count": 0,
+      "expected_origin_requests": 0,
+      "expected_origin_method": null,
+      "expected_origin_target": null,
+      "expected_proxy_requests": 1,
+      "expected_socks5": null
+    },
+    {
+      "name": "socks5_proxy_refused_rep_05",
+      "description": "SOCKS5H proxy replying REP=0x05 (connection refused) causes exit code NetworkError (4), 0 origin requests, and no output file.",
+      "exit_code": 4,
+      "stdout_empty": true,
+      "stderr_non_empty": true,
+      "expected_file": null,
+      "expected_file_len": null,
+      "expected_file_sha256": null,
+      "expected_work_file_count": 0,
+      "expected_origin_requests": 0,
+      "expected_origin_method": null,
+      "expected_origin_target": null,
+      "expected_proxy_requests": 1,
+      "expected_socks5": {
+        "greeting_methods": [0],
+        "selected_method": 0,
+        "auth_attempted": false,
+        "auth_succeeded": null,
+        "command": 1,
+        "atyp": 3,
+        "target_host": "download.invalid",
+        "target_port": 80,
+        "reply_code": 5
+      }
+    },
+    {
+      "name": "socks5_proxy_closed_handshake",
+      "description": "SOCKS5H proxy closing the TCP socket during greeting causes exit code NetworkError (4), 0 origin requests, and no output file.",
+      "exit_code": 4,
+      "stdout_empty": true,
+      "stderr_non_empty": true,
+      "expected_file": null,
+      "expected_file_len": null,
+      "expected_file_sha256": null,
+      "expected_work_file_count": 0,
+      "expected_origin_requests": 0,
+      "expected_origin_method": null,
+      "expected_origin_target": null,
+      "expected_proxy_requests": 1,
+      "expected_socks5": {
+        "greeting_methods": [0],
+        "selected_method": null,
+        "auth_attempted": false,
+        "auth_succeeded": null,
+        "command": null,
+        "atyp": null,
+        "target_host": null,
+        "target_port": null,
+        "reply_code": null
+      }
+    }
+  ]
+}

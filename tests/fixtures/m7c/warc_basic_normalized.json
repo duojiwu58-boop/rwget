@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "id": "warc_basic_normalized",
+  "description": "Basic WARC/1.0 archive (--warc-file --no-warc-compression) records warcinfo, request, response (with exact SHA-1 base32 WARC-Payload-Digest), metadata MANIFEST.txt, resource wget_arguments.txt, and resource wget.log with UUID/date/port normalized.",
+  "reference_wget_version": "GNU Wget 1.20.3 (patched-socks5h)",
+  "reference_binary_sha256": "b102715f6fc11e8d6f5d1da91a737afffaf612205f1c9195cd52d56a63430085",
+  "scenarios": [
+    {
+      "name": "warc_basic_uncompressed",
+      "description": "Single HTTP GET with --warc-file=session --no-warc-compression produces exact WARC/1.0 record sequence and payload SHA-1 base32 digest.",
+      "exit_code": 0,
+      "stdout_empty": true,
+      "stderr_non_empty": true,
+      "expected_warc_record_types": [
+        "warcinfo",
+        "request",
+        "response",
+        "metadata",
+        "resource",
+        "resource"
+      ],
+      "expected_payload_sha1_base32": "sha1:MV74EM64E746ZBQMU2CMEPRLCKCADBBB",
+      "expected_http_method": "GET",
+      "expected_header_seen": null,
+      "expected_saved_file": "doc.txt",
+      "expected_file_must_contain": [
+        "rwget-m7c-warc-payload"
+      ],
+      "expected_file_exact": "rwget-m7c-warc-payload\n"
+    }
+  ]
+}
