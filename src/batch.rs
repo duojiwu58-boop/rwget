@@ -149,6 +149,22 @@ where
     O: Write,
     E: Write,
 {
+    // Stream all response bodies into a sink. A spider may send only HEAD,
+    // and a staged file would attempt to replace the device on commit.
+    #[cfg(unix)]
+    let (mut sink, mut null_options);
+    #[cfg(unix)]
+    let (options, mut output): (&Options, &mut dyn Write) = if matches!(&options.output_document, Some(OutputDocument::File(path)) if path == Path::new("/dev/null"))
+    {
+        null_options = options.clone();
+        null_options.output_document = Some(OutputDocument::Stdout);
+        sink = io::sink();
+        (&null_options, &mut sink)
+    } else {
+        (options, stdout)
+    };
+    #[cfg(unix)]
+    let stdout = &mut output;
     let batch = run_batch_inner(client, options, raw_urls, cwd, controls, stdout, stderr);
     if options.delete_after || !options.accept.is_empty() || !options.reject.is_empty() {
         crate::output::CREATED_DIRS

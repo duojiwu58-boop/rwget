@@ -2845,7 +2845,7 @@ where
                 } else if options.verbosity == Verbosity::Verbose {
                     let _ = writeln!(
                         stderr,
-                        "Skipping symbolic link '{}' (--no-retr-symlinks; local symlinks are not created on Windows).",
+                        "Skipping symbolic link '{}' (--no-retr-symlinks; local symlinks are disabled).",
                         entry.name
                     );
                 }

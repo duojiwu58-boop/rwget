@@ -616,7 +616,7 @@ impl HstsStore {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let mut staged = StagedFile::open(parent, false)?;
+        let mut staged = StagedFile::open_private(parent)?;
         let content = self.serialize(now);
         staged.write_all(content.as_bytes()).map_err(|err| {
             RwgetError::new(

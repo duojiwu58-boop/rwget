@@ -32,9 +32,9 @@ use crate::error::{RwgetError, WgetExitCode};
 /// Default fallback filename when a URL has an empty path or trailing `/`.
 pub const DEFAULT_INDEX_FILENAME: &str = "index.html";
 
-/// Maximum derived filename length in UTF-16 code units, leaving room for numeric
-/// suffixes (`.1`, `.2`, ...) and Windows MAX_PATH margins.
-const MAX_DERIVED_FILENAME_UTF16: usize = 200;
+/// Maximum filename length in Windows UTF-16 units or Unix UTF-8 bytes.
+/// Leave room for sidecars and numeric suffixes (`.1`, `.2`, ...) and Windows MAX_PATH margins.
+const MAX_COMPONENT_UNITS: usize = 200;
 
 /// Maximum attempts to create a unique sibling temp file before failing.
 const MAX_TEMP_CREATE_ATTEMPTS: u32 = 1024;
@@ -320,6 +320,8 @@ pub fn prepare_replace_destination(
     backups: usize,
     unlink: bool,
 ) -> Result<(), RwgetError> {
+    #[cfg(unix)]
+    reject_special_target(target_path)?;
     if backups > 0 {
         rotate_backups(target_path, backups)?;
     } else if unlink {
@@ -366,8 +368,8 @@ pub fn sanitize_windows_filename(candidate: &str) -> String {
         sanitized.insert(0, '_');
     }
 
-    if sanitized.encode_utf16().count() > MAX_DERIVED_FILENAME_UTF16 {
-        sanitized = truncate_utf16_preserving_ext(&sanitized, MAX_DERIVED_FILENAME_UTF16);
+    if component_units(&sanitized) > MAX_COMPONENT_UNITS {
+        sanitized = truncate_component_preserving_ext(&sanitized, MAX_COMPONENT_UNITS);
         sanitized = trim_trailing_dots_and_spaces(&sanitized).to_string();
         if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
             return DEFAULT_INDEX_FILENAME.to_string();
@@ -410,8 +412,8 @@ pub fn sanitize_windows_dir_component(candidate: &str) -> String {
         sanitized.insert(0, '_');
     }
 
-    if sanitized.encode_utf16().count() > MAX_DERIVED_FILENAME_UTF16 {
-        sanitized = truncate_utf16_prefix(&sanitized, MAX_DERIVED_FILENAME_UTF16);
+    if component_units(&sanitized) > MAX_COMPONENT_UNITS {
+        sanitized = truncate_component_prefix(&sanitized, MAX_COMPONENT_UNITS);
         sanitized = trim_trailing_dots_and_spaces(&sanitized).to_string();
         if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
             return "_".to_string();
@@ -712,7 +714,9 @@ pub fn verify_child_path_inside_dir(
     target_dir: &Path,
     filename: &str,
 ) -> Result<PathBuf, RwgetError> {
-    if filename.is_empty() || filename.contains('/') || filename.contains('\\') {
+    // Unix Path accepts drive prefixes as ordinary names. Keep derived
+    // components portable when mirrors are copied between operating systems.
+    if filename.is_empty() || filename.contains(['/', '\\', ':', '\0']) {
         return Err(RwgetError::new(
             WgetExitCode::FileIoError,
             format!("rwget: refused unsafe output filename '{filename}'"),
@@ -742,6 +746,20 @@ pub fn verify_child_path_inside_dir(
     }
 
     Ok(joined)
+}
+
+/// An atomic rename must never replace a device, FIFO or socket.
+#[cfg(unix)]
+fn reject_special_target(path: &Path) -> Result<(), RwgetError> {
+    if let Ok(meta) = fs::metadata(path) {
+        if !meta.is_file() && !meta.is_dir() {
+            return Err(RwgetError::new(
+                WgetExitCode::FileIoError,
+                format!("rwget: Cannot replace special file '{}'", path.display()),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Resolves and validates the output plan before any network request is made.
@@ -778,6 +796,8 @@ pub fn plan_output(
                 }
 
                 let target_path = resolve_against_cwd(effective_cwd, raw_path);
+                #[cfg(unix)]
+                reject_special_target(&target_path)?;
                 let display_name = display_path_relative(&target_path, effective_cwd);
 
                 // Reject existing directories immediately before touching the network.
@@ -1019,12 +1039,36 @@ pub struct StagedFile {
     committed: bool,
 }
 
+/// Create sensitive files owner-only on Unix, before writing any data.
+pub(crate) fn private_file_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
 impl StagedFile {
     /// Creates a new exclusive (`create_new(true)`) sibling temporary file in `target_dir`.
     ///
     /// When `create_dir` is `true` (for `-P PREFIX`), creates `target_dir` and any missing
     /// parent directories first.
     pub fn open(target_dir: &Path, create_dir: bool) -> Result<Self, RwgetError> {
+        Self::open_with_options(target_dir, create_dir, OpenOptions::new())
+    }
+
+    pub(crate) fn open_private(target_dir: &Path) -> Result<Self, RwgetError> {
+        Self::open_with_options(target_dir, false, private_file_options())
+    }
+
+    fn open_with_options(
+        target_dir: &Path,
+        create_dir: bool,
+        mut options: OpenOptions,
+    ) -> Result<Self, RwgetError> {
         let dir = if target_dir.as_os_str().is_empty() {
             Path::new(".")
         } else {
@@ -1046,11 +1090,7 @@ impl StagedFile {
         for attempt in 0..MAX_TEMP_CREATE_ATTEMPTS {
             let name = format!(".rwget.tmp.{pid}.{seq}.{attempt}");
             let temp_path = dir.join(&name);
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp_path)
-            {
+            match options.write(true).create_new(true).open(&temp_path) {
                 Ok(file) => {
                     return Ok(Self {
                         file: Some(file),
@@ -1617,25 +1657,37 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn truncate_utf16_preserving_ext(name: &str, max_units: usize) -> String {
+fn component_units(s: &str) -> usize {
+    if cfg!(windows) {
+        s.encode_utf16().count()
+    } else {
+        s.len()
+    }
+}
+
+fn truncate_component_preserving_ext(name: &str, max_units: usize) -> String {
     if let Some(dot_idx) = name.rfind('.') {
         let ext = &name[dot_idx..];
-        let ext_units = ext.encode_utf16().count();
+        let ext_units = component_units(ext);
         if dot_idx > 0 && ext_units <= 32 && ext_units < max_units {
             let stem_budget = max_units - ext_units;
-            let mut stem = truncate_utf16_prefix(&name[..dot_idx], stem_budget);
+            let mut stem = truncate_component_prefix(&name[..dot_idx], stem_budget);
             stem.push_str(ext);
             return stem;
         }
     }
-    truncate_utf16_prefix(name, max_units)
+    truncate_component_prefix(name, max_units)
 }
 
-fn truncate_utf16_prefix(s: &str, max_units: usize) -> String {
+fn truncate_component_prefix(s: &str, max_units: usize) -> String {
     let mut out = String::new();
     let mut units = 0usize;
     for ch in s.chars() {
-        let len = ch.len_utf16();
+        let len = if cfg!(windows) {
+            ch.len_utf16()
+        } else {
+            ch.len_utf8()
+        };
         if units + len > max_units {
             break;
         }
@@ -1766,6 +1818,21 @@ mod tests {
         assert_eq!(sanitize_windows_filename("console.log"), "console.log");
         assert_eq!(sanitize_windows_filename("COM10.txt"), "COM10.txt");
         assert_eq!(sanitize_windows_filename("null.bin"), "null.bin");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unicode_components_leave_space_for_sidecars_in_bytes() {
+        let dir = TempDir::new("unicode");
+        let long = "文件".repeat(110);
+        let folder = super::sanitize_windows_dir_component(&long);
+        let name = sanitize_windows_filename(&format!("{long}.bin"));
+        assert!(name.ends_with(".bin"));
+        assert!(folder.len() <= super::MAX_COMPONENT_UNITS);
+        assert!(name.len() <= super::MAX_COMPONENT_UNITS);
+        let child = dir.path.join(folder);
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join(format!("{name}.rwget.state")), b"state").unwrap();
     }
 
     #[test]

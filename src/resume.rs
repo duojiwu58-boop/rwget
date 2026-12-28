@@ -13,7 +13,7 @@
 //!   known total length, and `Content-Length` before appending a single byte.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -574,8 +574,7 @@ pub fn save_resume_state_atomic(state_path: &Path, state: &ResumeState) -> Resul
 
     for attempt in 0..128u32 {
         let tmp_path = parent.join(format!(".rwget.state.tmp.{pid}.{seq}.{attempt}"));
-        match OpenOptions::new()
-            .write(true)
+        match crate::output::private_file_options()
             .create_new(true)
             .open(&tmp_path)
         {

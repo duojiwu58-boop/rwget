@@ -617,7 +617,7 @@ impl CookieJar {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let mut staged = StagedFile::open(parent, false)?;
+        let mut staged = StagedFile::open_private(parent)?;
         self.save_to_writer(&mut staged, keep_session_cookies, now)
             .map_err(|err| {
                 RwgetError::new(

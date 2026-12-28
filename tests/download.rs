@@ -1544,3 +1544,56 @@ max_redirect = 1
         Some("enabled")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_output_devices_and_private_state() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::os::unix::net::UnixListener;
+
+    let sbx = Sandbox::new("unix-devices");
+    let mut response = HttpResponse::ok_binary(b"download this".to_vec());
+    response
+        .extra_headers
+        .push(("Set-Cookie".into(), "token=example; Path=/".into()));
+    let origin = HttpTestServer::start([("/file".into(), response)]);
+    let url = origin.url("/file");
+    let before = fs::metadata("/dev/null").unwrap();
+    let result = sbx.run_command(
+        wget_exe(),
+        &[
+            "--no-config",
+            "--no-proxy",
+            "--no-hsts",
+            "--keep-session-cookies",
+            "--save-cookies=jar",
+            "-O",
+            "/dev/null",
+            &url,
+            &url,
+        ],
+        &[],
+        DEFAULT_SUBPROCESS_TIMEOUT,
+    );
+    assert_eq!(result.exit_code, Some(0), "{}", result.sanitized_stderr);
+    assert!(result.stdout.is_empty());
+    let after = fs::metadata("/dev/null").unwrap();
+    assert!(after.file_type().is_char_device());
+    assert_eq!(before.ino(), after.ino());
+    assert_eq!(origin.requests().len(), 2);
+    assert!(origin.requests().iter().all(|req| req.method == "GET"));
+    let jar = sbx.work_dir().join("jar");
+    assert_eq!(fs::metadata(&jar).unwrap().mode() & 0o077, 0);
+    assert!(fs::read_to_string(&jar).unwrap().contains("example"));
+    let path = sbx.work_dir().join("socket");
+    let _listener = UnixListener::bind(&path).unwrap();
+    let result = sbx.run_command(
+        wget_exe(),
+        &["--no-config", "--no-hsts", "--unlink", "-O", "socket", &url],
+        &[],
+        DEFAULT_SUBPROCESS_TIMEOUT,
+    );
+    assert_eq!(result.exit_code, Some(3));
+    assert!(fs::metadata(path).unwrap().file_type().is_socket());
+    assert_eq!(origin.requests().len(), 2);
+}

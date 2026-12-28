@@ -76,9 +76,8 @@ impl WarcTempFile {
         let seq = WARC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         for attempt in 0..1024u32 {
             let path = dir.join(format!(".rwget.warc.{pid}.{seq}.{attempt}.tmp"));
-            match OpenOptions::new()
+            match crate::output::private_file_options()
                 .read(true)
-                .write(true)
                 .create_new(true)
                 .open(&path)
             {
