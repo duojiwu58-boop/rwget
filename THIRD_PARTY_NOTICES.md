@@ -7,10 +7,12 @@ This file documents all third-party Rust crates locked in `Cargo.lock` for `rwge
 - **Active `x86_64-pc-windows-gnu` dev-only test dependencies** (NOT compiled or linked into `dist\wget.exe` or `dist\wget-socks5h.exe`): 4
 - **Other-target-only locked crates** (present in `Cargo.lock` for Cargo multi-target resolution, e.g., Unix, macOS, WASI, or non-x86_64 Windows `cfg` targets; NOT compiled on `x86_64-pc-windows-gnu`): 30
 
+The tables below use Windows as the reference target. The Linux x86_64 and ARM64 GNU targets share the same normal and build dependency set. Linux uses `openssl-probe` for certificate discovery in place of the Windows `schannel` backend. See section 6 for its license. Run `cargo tree --locked --target x86_64-unknown-linux-gnu -e normal,build` or substitute `aarch64-unknown-linux-gnu` to inspect the resolved graph.
+
 ## 1. Special Data, Cryptography & Platform Notices
 
 - **Mozilla Public Suffix List (MPL-2.0)** via `psl 2.1.284`: The `psl` Rust crate source code is licensed under `MIT/Apache-2.0`, and it embeds compiled Public Suffix List data derived from the Mozilla Public Suffix List (<https://publicsuffix.org/>), which is subject to the **Mozilla Public License 2.0 (MPL-2.0)**.
-- **`ring 0.17.14` (`Apache-2.0 AND ISC`)**: Cryptographic backend used by `rustls` and WARC SHA-1/CSPRNG on Windows x64. Portions originate from BoringSSL / OpenSSL and carry ISC and Apache-2.0 attribution requirements; see the upstream `LICENSE` in <https://github.com/briansmith/ring>.
+- **`ring 0.17.14` (`Apache-2.0 AND ISC`)**: Cryptographic backend used by `rustls` and WARC SHA-1/CSPRNG on Windows and Linux. Portions originate from BoringSSL / OpenSSL and carry ISC and Apache-2.0 attribution requirements; see the upstream `LICENSE` in <https://github.com/briansmith/ring>.
 - **Unicode / ICU4X Data (`Unicode-3.0`)**: UTS #46 IDNA / internationalization crates (`icu_*`, `idna_adapter`, `zerovec`, etc.) embed Unicode Character Database data licensed under **Unicode-3.0**.
 - **Windows System DLLs**: The standalone release binary links dynamically only against standard OS-provided Windows system DLLs (verified offline by `scripts/verify.ps1`). No GNU Wget C source files, OpenSSL binaries, MinGW runtime DLLs, or Microsoft VC++ redistributables are bundled or redistributed.
 

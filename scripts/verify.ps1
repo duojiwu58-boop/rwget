@@ -335,6 +335,15 @@ $allowedSystemDlls = [System.Collections.Generic.HashSet[string]]::new([System.S
 foreach ($dll in @(
     'advapi32.dll',
     'api-ms-win-core-synch-l1-2-0.dll',
+    # MinGW-w64 builds targeting the Windows Universal CRT use these API sets.
+    'api-ms-win-crt-environment-l1-1-0.dll',
+    'api-ms-win-crt-heap-l1-1-0.dll',
+    'api-ms-win-crt-locale-l1-1-0.dll',
+    'api-ms-win-crt-math-l1-1-0.dll',
+    'api-ms-win-crt-private-l1-1-0.dll',
+    'api-ms-win-crt-runtime-l1-1-0.dll',
+    'api-ms-win-crt-stdio-l1-1-0.dll',
+    'api-ms-win-crt-string-l1-1-0.dll',
     'bcrypt.dll',
     'bcryptprimitives.dll',
     'crypt32.dll',

@@ -1,12 +1,26 @@
 # `rwget` 与 C 版 Wget 1.20.3（`patched-socks5h`）基线及兼容矩阵
 
-`rwget` 是用 **Rust 重写的 Wget**，为 HTTP 和 HTTPS 下载提供**原生 SOCKS5 代理支持**。同一个 `wget.exe` 支持 `socks5://`（本机解析目标域名）和 `socks5h://`（代理解析目标域名）。[查看命令示例](../README.zh-CN.md)。
+`rwget` 是用 **Rust 重写的 Wget**，为 HTTP 和 HTTPS 下载提供**原生 SOCKS5 代理支持**。Windows 的 `wget.exe` 和 Linux 的 `wget` 都支持 `socks5://`（本机解析目标域名）和 `socks5h://`（代理解析目标域名）。[查看命令示例](../README.zh-CN.md)。
 
 本文档记录 `rwget` 的独立行为基线与命令行/配置/补丁兼容清单。参考基线取自只读维护分支 `wget-1.20.3`（Windows x64 MinGW-w64 构建），`rwget` 在构建和运行时不依赖、不调用、不链接旧版二进制或代码。
 
 > 状态约定：仅经过对应里程碑自动化测试验证的项才可标为 `已实现`；未实现或尚未对照验证的项一律标为 `计划中`。
 
-## 交付范围（M0–M8）兼容清单与交付状态
+## 当前平台与验证范围
+
+| 平台 | 编译目标 | 本机验证 |
+| --- | --- | --- |
+| Windows x86_64 | `x86_64-pc-windows-gnu` | `scripts/verify.ps1` 检查 PE、DLL、文件哈希和隔离下载 |
+| Linux x86_64 | `x86_64-unknown-linux-gnu` | `python3 scripts/verify-linux.py` 检查 ELF 架构和隔离下载 |
+| Linux ARM64 | `aarch64-unknown-linux-gnu` | 同上，在 ARM64 主机上编译和运行 |
+
+三个平台使用相同的 HTTP、FTP、SOCKS5、SOCKS5H、WARC 和续传实现。[持续集成](../.github/workflows/ci.yml) 在各目标主机执行常规测试并验证发布版。原 C 版对照属于额外的 Windows 验证。
+
+- Linux 使用 glibc 和系统 CA 证书，优先读取 `$HOME/.wgetrc` 作为默认用户配置。可用 `WGETRC` 显式指定用户配置文件，或用 `SYSTEM_WGETRC` 指定系统配置。默认不会读取 `/etc/wgetrc`。
+- 为方便在不同平台间复制镜像，自动生成的文件名均遵循可移植字符限制。Windows 按 UTF-16 单元计长，Linux 按 UTF-8 字节计长。Linux 的 `-O /dev/null` 消费完整响应，`-O -` 输出至标准输出。
+- Linux 上新建的 Cookie、HSTS 和续传状态文件仅允许所有者读写。FTP 的 `--preserve-permissions` 在 Linux 上保留读写执行位，在 Windows 上映射为只读属性。
+
+## Windows 初始交付范围（M0–M8）与历史基线
 
 `rwget 0.1.0` 已完成 M0–M7 全部里程碑实现及 M8（M8a–M8d）独立代码审核整改与回归验证，覆盖 Windows x64 日常 HTTP/HTTPS、`http://`/`socks5://`/`socks5h://` 代理、FTP/FTPS、递归镜像与离线改写、WARC/1.0 归档、时间戳及高级 TLS（不覆盖、不调用、不分发原 C 版 `wget.exe`）：
 

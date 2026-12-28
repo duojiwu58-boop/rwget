@@ -4,12 +4,40 @@
 
 rwget rewrites Wget in Rust and adds native SOCKS5 support for HTTP and HTTPS. Jump to [SOCKS5 and SOCKS5H examples](#http-socks5-and-socks5h-proxies) to choose where the destination hostname is resolved.
 
+## Native builds on Linux x86_64 and ARM64
+
+Run the same commands on either architecture using rustup, a native C toolchain, and system CA certificates. On Ubuntu the development packages are `build-essential` and `ca-certificates`. The verification script also needs Python 3. The native GNU build links to glibc, so build on a compatible distribution.
+
+```sh
+cargo build --locked --release
+./target/release/wget --version
+cargo test --locked
+python3 scripts/verify-linux.py
+```
+
+The script checks ELF architecture and runs a temporary copy against a local HTTP server. It verifies a Unicode filename, binary stdout, and preservation of an existing file on a 404. It accepts an optional executable path if you use a custom Cargo target directory.
+
+Use `./target/release/wget` in place of `.\dist\wget.exe` in the examples. For instance, these commands download through the same SOCKS proxy with different DNS settings.
+
+```sh
+./target/release/wget --no-config -e https_proxy=socks5://127.0.0.1:1080 https://example.com/
+./target/release/wget --no-config -e https_proxy=socks5h://127.0.0.1:1080 https://example.com/
+```
+
+On Linux, `-O /dev/null` consumes the download without creating a file. For a pipe, use `-O -`. The same portable naming rules apply to mirrors on all hosts. Linux limits automatically generated path components to 200 UTF-8 bytes, leaving space for numbered files and resume metadata. New cookie jars, HSTS files, and resume state files are created with owner-only permissions. FTP `--preserve-permissions` applies the remote rwx bits.
+
 ## Prerequisites & Building on Windows (GNU Toolchain)
 
 ### Prerequisites
 
 1. **PowerShell 7+** (`pwsh.exe`).
-2. **Rust GNU toolchain `1.97.1-x86_64-pc-windows-gnu`** — automatically selected by [rust-toolchain.toml](../rust-toolchain.toml) inside this repository without changing your global `rustup default`.
+2. **Rust GNU toolchain `1.97.1-x86_64-pc-windows-gnu`** — [rust-toolchain.toml](../rust-toolchain.toml) pins the version across platforms. To choose the Windows GNU host for this shell, run
+
+   ```powershell
+   rustup toolchain install 1.97.1-x86_64-pc-windows-gnu
+   $env:RUSTUP_TOOLCHAIN = '1.97.1-x86_64-pc-windows-gnu'
+   ```
+
 3. **MinGW-w64 `x86_64` tools (`gcc.exe`, `dlltool.exe`) on `PATH`** — required during compilation of native/assembly components in `ring` and `windows-sys` on the `x86_64-pc-windows-gnu` target. You can prepend your MinGW `bin` folder to the current PowerShell session only:
 
    ```powershell
@@ -41,6 +69,8 @@ cargo test --locked
 .\scripts\verify.ps1
 ```
 
+For Windows packaging, the script defaults to the GNU toolchain unless you specify `RUSTUP_TOOLCHAIN` or `-Target`. Windows builds may import system [Universal CRT](https://learn.microsoft.com/en-us/cpp/windows/universal-crt-deployment) API sets depending on the MinGW toolchain.
+
 `scripts/package.ps1` discovers the compiled `wget.exe` path from Cargo's JSON artifact messages, so it works transparently with default `target\release\wget.exe`, custom `CARGO_TARGET_DIR`, or an explicit `-Target` triple (as well as `-SkipBuild -BinaryPath <path>`). `scripts/verify.ps1` parses PE32+ import tables directly (cross-checking with `objdump` if available on `PATH` or `$env:OBJDUMP`) and runs both executables from an isolated temporary copy with `PATH` stripped to Windows system directories.
 
 > **Note for non-ASCII source paths on MinGW-w64**: `rwget` builds and tests cleanly when the source directory contains spaces or non-ASCII (e.g., Chinese) characters, provided `CARGO_TARGET_DIR` points to an ASCII path (spaces in `CARGO_TARGET_DIR` are supported). MinGW Binutils `ld.exe` uses the legacy Windows ANSI codepage when opening object/archive paths passed by `rustc`, so setting `$env:CARGO_TARGET_DIR` to an ASCII folder avoids linker lookup failures if your checkout lives under a non-ASCII directory.
@@ -51,7 +81,7 @@ cargo test --locked
 
 ### Direct HTTPS Downloads
 
-`rwget` verifies TLS certificates against the Windows system root certificate store by default.
+`rwget` verifies TLS certificates against the host's system trust store by default.
 
 **PowerShell** (invoke `wget.exe` or `wget-socks5h.exe` explicitly to bypass the `wget` alias in Windows PowerShell 5.1):
 
@@ -69,7 +99,7 @@ dist\wget.exe -P downloads https://example.com/archive.tar.gz
 
 ### Configuration Files (`wget.ini`, `.wgetrc`, `WGETRC`, `--no-config`, `-e`)
 
-Unless `--no-config` or `--config=FILE` is passed, `rwget` loads configuration in Windows Wget precedence order:
+Unless `--no-config` or `--config=FILE` is passed, `rwget` uses the same configuration order across hosts. On Linux, set `SYSTEM_WGETRC=/etc/wgetrc` explicitly to use a compatible system file.
 
 1. `SYSTEM_WGETRC` (if set and existing), followed by **at most one** user config file:
    1. `WGETRC` environment variable (if set and non-empty; a missing/unreadable explicit `WGETRC` exits `1`).
@@ -182,14 +212,14 @@ Get-Content urls.txt | .\dist\wget.exe -i - -P downloads
 
 ## Coverage and known differences
 
-`rwget` covers the M0–M8 roadmap for Windows x64 (without claiming unverified 100% parity across every edge case of upstream GNU Wget):
+The shared Rust implementation provides the following features on Windows and Linux. Platform-specific details are marked below.
 
-- **Transport & TLS**: Streaming HTTP/HTTPS via `reqwest`/`tokio`/`rustls` (`ring`), Windows native root CA store, custom `--ca-certificate`, HTTP forward/CONNECT, `socks5://` and `socks5h://` (unauthenticated & username/password, zero direct fallback), and standard Wget exit codes `0..=8`.
+- **Transport & TLS**: Streaming HTTP/HTTPS via `reqwest`/`tokio`/`rustls` (`ring`), native system CA store, custom `--ca-certificate`, HTTP forward/CONNECT, `socks5://` and `socks5h://` (unauthenticated & username/password, zero direct fallback), and standard Wget exit codes `0..=8`.
 - **CLI & Config**: Ordered GNU-Wget-compatible argument parsing, `--config`/`--no-config`/`-e`, `SYSTEM_WGETRC`/`WGETRC`/`$HOME\.wgetrc`/`<exe_dir>\wget.ini`, per-hop proxy routing, `no_proxy`, and secret redaction across logs/errors/WARC (including bundled `-qe` clusters and URL passwords containing spaces).
 - **Core Download & Output**: Redirect chains with `--max-redirect` and cross-origin credential stripping, Windows-safe naming & reserved device-name protection, atomic file commits, `-O`, `-O -`, `-P`, `-nc`, `--spider`, `-q`/`-v`/`-nv`, `--header`, `-U`, and `--referer`.
 - **Resume, Retries & Limits**: Safe `-c` resume (`Range` + RFC 9110 `If-Range`, sidecar `.rwget.part`/`.rwget.state`, strict `206`/`200`/`416` validation with pre-write `ETag`/`Last-Modified` conflict rejection, `-N -c` `HEAD` splicing protection), `-t`, `--waitretry`, `--retry-connrefused`, `--retry-on-http-error`, `-T`/`--dns-timeout`/`--connect-timeout`/`--read-timeout`, and `--limit-rate`.
 - **Web & Batch Features**: Session & Netscape cookies with static Mozilla PSL rejection, UTS #46 IDNA / Unicode paths, HSTS cache & upgrades, origin Basic & Digest (MD5/SHA-256) auth isolated from proxy credentials, `--post-data`/`--post-file`, `--compression`, and `-i` sequential batch downloads.
-- **Standalone Packaging**: Reproducible `scripts/package.ps1` and offline `scripts/verify.ps1` producing identical `wget.exe` and `wget-socks5h.exe` with Windows system DLLs only.
+- **Windows packaging**: Reproducible `scripts/package.ps1` and offline `scripts/verify.ps1` producing identical `wget.exe` and `wget-socks5h.exe` with Windows system DLLs only.
 - **FTP / FTPS**: Async FTP/FTPS (`PASV`/`EPSV`/`PORT`/`EPRT`, Unix/ISO/DOS listing & safe HTML index, `--no-remove-listing`, globbing/`--no-glob`/`--ignore-case`/`--retr-symlinks`/`--preserve-permissions`, `-N`/`-m` timestamping via UTC `LIST` + RFC 3659 `MDTM` & `--use-server-timestamps`, safe `-c` resume with `SIZE`/`MDTM`/over-delivery checks, explicit & implicit FTPS with `PBSZ`/`PROT P/C` & `--ftps-resume-ssl`, HTTP forward proxy with `-N`/WARC/headers, and strict exit-8 rejection of SOCKS5/5H proxies across direct, glob, recursive `LIST`, and `--follow-ftp`).
 - **Recursive Mirroring & Offline Conversion**: BFS crawling with cycle deduplication, `-r`/`-l`/`-m`/`-p`/`-k`/`-K`/`--convert-file-only`/`-E`, `robots.txt` (in-memory under `--spider`/`--delete-after`/`-nc`/read-only) & `<meta name="robots" content="nofollow">`, HTML/CSS byte-span extraction, `-A`/`-R`/`--accept-regex`/`--reject-regex`/`-D`/`--exclude-domains`/`-H`/`-L`/`-np`/`-I`/`-X`/`--https-only`/`--follow-ftp`/`--rejected-log`, directory layout controls (`-nd`/`-x`/`-nH`/`--protocol-directories`/`--cut-dirs`), safe `--delete-after` (preserving skipped files and pre-existing directories), zero-disk recursive `--spider`, `-i -F -B`, and recursive FTP with timestamping.
 - **WARC/1.0 & Remaining Options**: ISO 28500 WARC/1.0 (multi-member GZIP or plain `.warc`, unbounded streaming capture of large redirect/error/chunked responses, `WARC-Truncated` on disconnect/timeout/partial, `--warc-max-size` rotation keeping request+response paired, `--warc-cdx` with whitespace escaping & redirect redaction, `--warc-dedup` revisit records excluding truncated/bodiless/`206`, deferred non-orphan requests, SHA-1 base32 digests, metadata & log archiving), HTTP & FTP `-N` timestamping, `--trust-server-names`, `--content-disposition`, `--content-on-error`, `--save-headers`, `--backups`, `--unlink`, `--method` (including RFC 9110 bodiless `--method=HEAD`, `204`, and `304`), `--body-data`/`--body-file`, `--start-pos` (streaming `200 OK` prefix skip & absolute-offset retry), `-o`/`-a`/`-d`/`-b`/`-S`/`--progress`/`--show-progress`/`--report-speed` (HTTP/HTTPS), `-w`/`--random-wait`/`-Q`/`--bind-address`/`--no-dns-cache`/`-4`/`-6`/`--prefer-family`, `.netrc`/`--ask-password`/`--use-askpass`, and unified Rustls advanced TLS (`--certificate`/`--private-key`, `--ca-directory`, `--crl-file`, `--pinnedpubkey`, `--secure-protocol`, `--ciphers`).

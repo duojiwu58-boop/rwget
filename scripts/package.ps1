@@ -21,6 +21,11 @@ function Invoke-CargoReleaseBuild {
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $cargoCmd.Source
     $psi.WorkingDirectory = $RepoRoot
+    # The shared rust-toolchain.toml now selects a native host. Preserve the
+    # Windows GNU package default without changing the caller's rustup settings.
+    if ($IsWindows -and -not $env:RUSTUP_TOOLCHAIN -and -not $TargetTriple) {
+        $psi.Environment['RUSTUP_TOOLCHAIN'] = '1.97.1-x86_64-pc-windows-gnu'
+    }
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true

@@ -2,9 +2,9 @@
 
 [English](README.md) · [详细用法](docs/usage.md) · [兼容性清单](docs/compatibility.md) · [MIT 许可证](LICENSE)
 
-**rwget 用 Rust 重写了 Wget，并为 HTTP 和 HTTPS 下载新增了原生 SOCKS5 代理支持。** 这个独立项目面向 Windows x64，保留了 GNU Wget 常用的命令行参数。
+**rwget 用 Rust 重写了 Wget，并为 HTTP 和 HTTPS 下载新增了原生 SOCKS5 代理支持。** 项目保留了 GNU Wget 常用的命令行参数，支持 **Windows x86_64、Linux x86_64 和 Linux ARM64**。
 
-同一个 `wget.exe` 支持两种代理模式。用 `socks5://` 时，由本机解析目标域名。用 `socks5h://` 时，由代理服务器解析目标域名。
+两种代理模式内置于同一个程序。以下示例在 Windows 使用 `wget.exe`，在 Linux 可换成 `./target/release/wget`。用 `socks5://` 时，由本机解析目标域名。用 `socks5h://` 时，由代理服务器解析目标域名。
 
 ```powershell
 # SOCKS5，使用本机 DNS
@@ -16,15 +16,48 @@ wget.exe -e https_proxy=socks5h://127.0.0.1:1080 https://example.com/
 
 将 `127.0.0.1:1080` 换成你的 SOCKS5 代理地址。下载 HTTP 网址时，把 `https_proxy` 换成 `http_proxy`。更多示例见[代理配置指南](docs/usage.md#http-socks5-and-socks5h-proxies)。
 
-编译后只需一个 `wget.exe`，还能断点续传、镜像网站和保存 WARC 网页档案。与 GNU Wget 1.20.3 的行为差异见[兼容性清单](docs/compatibility.md)。
+还可以断点续传、镜像网站和保存 WARC 网页档案。与 GNU Wget 1.20.3 的行为差异见[兼容性清单](docs/compatibility.md)。
 
 ## 从源码开始
 
-准备 PowerShell 7、Git 和 rustup，并把 MinGW-w64 的 `gcc.exe`、`dlltool.exe` 所在目录加入 `PATH`。仓库中的 [rust-toolchain.toml](rust-toolchain.toml) 指定了 Rust GNU 工具链版本。
+[持续集成](https://github.com/duojiwu58-boop/rwget/actions/workflows/ci.yml) 在以下三个平台上分别编译并运行测试。
+
+| 平台 | Rust 目标 | 程序路径 |
+| --- | --- | --- |
+| Windows x86_64 | `x86_64-pc-windows-gnu` | `target\release\wget.exe` |
+| Linux x86_64 | `x86_64-unknown-linux-gnu` | `target/release/wget` |
+| Linux ARM64 | `aarch64-unknown-linux-gnu` | `target/release/wget` |
+
+### Linux
+
+准备 Git、rustup、本机 C 编译器和链接器，并安装系统 CA 证书包。两种 Linux 架构都使用 glibc，在对应架构的机器上运行相同命令即可。
+
+```sh
+git clone https://github.com/duojiwu58-boop/rwget.git
+cd rwget
+cargo build --release --locked
+./target/release/wget --version
+./target/release/wget -O example.html https://example.com/
+# 可选，本机已有 SOCKS5 代理时使用
+./target/release/wget -e https_proxy=socks5h://127.0.0.1:1080 -O proxy.html https://example.com/
+```
+
+建议使用独立名称安装，保留系统自带的 `wget`。
+
+```sh
+install -Dm755 target/release/wget "$HOME/.local/bin/rwget"
+"$HOME/.local/bin/rwget" --version
+```
+
+### Windows
+
+准备 PowerShell 7、Git 和 rustup，并把 MinGW-w64 的 `gcc.exe`、`dlltool.exe` 所在目录加入 `PATH`。以下命令为当前会话选择 GNU 工具链。
 
 ```powershell
 git clone https://github.com/duojiwu58-boop/rwget.git
 cd rwget
+rustup toolchain install 1.97.1-x86_64-pc-windows-gnu
+$env:RUSTUP_TOOLCHAIN = '1.97.1-x86_64-pc-windows-gnu'
 cargo build --release --locked
 .\target\release\wget.exe --version
 .\target\release\wget.exe -O example.html https://example.com/
@@ -36,7 +69,7 @@ cargo build --release --locked
 
 ## 常用场景
 
-以下命令假定已将程序加入 `PATH`。请将示例网址换成实际值。
+以下 PowerShell 命令假定已将程序加入 `PATH`。Linux 用户可将 `wget.exe` 换成上一步安装的 `rwget`。请将示例网址换成实际值。
 
 ```powershell
 # 断点续传，最多尝试 5 次，超时 30 秒
@@ -62,15 +95,20 @@ wget.exe --warc-file=capture --warc-cdx https://example.com/
 
 ## 测试与打包
 
-```powershell
+```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+```
+
+Linux 编译发布版后，运行 `python3 scripts/verify-linux.py` 验证架构、文件下载和标准输出。Windows 则在 PowerShell 中运行以下脚本。
+
+```powershell
 .\scripts\package.ps1
 .\scripts\verify.ps1
 ```
 
-常规测试使用本地样本和回环服务器。可选的对照测试需要另行提供参考程序。打包脚本在 `dist` 下生成 `wget.exe`、内容相同的备用名称 `wget-socks5h.exe` 和校验文件 `SHA256SUMS.txt`。日常使用只需保留一个 EXE。
+常规测试使用本地样本和回环服务器。可选的对照测试需要另行提供参考程序。Windows 打包脚本在 `dist` 下生成 `wget.exe`、内容相同的备用名称 `wget-socks5h.exe` 和校验文件 `SHA256SUMS.txt`。日常使用只需保留一个 EXE。
 
 欢迎提交问题和改进。反馈时请附上版本号、最小复现命令、预期结果和实际退出码。
 
