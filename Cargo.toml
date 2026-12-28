@@ -2,7 +2,7 @@
 name = "rwget"
 version = "0.1.0"
 edition = "2021"
-description = "A standalone Wget-compatible downloader for Windows x64 with SOCKS5H, resumable downloads, mirroring and WARC"
+description = "An independent rewrite of Wget in Rust for Windows x64 with native SOCKS5 and SOCKS5H proxy support for HTTP and HTTPS downloads."
 license = "MIT"
 repository = "https://github.com/duojiwu58-boop/rwget"
 readme = "README.md"

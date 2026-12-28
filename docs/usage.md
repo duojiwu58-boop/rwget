@@ -2,6 +2,8 @@
 
 [English overview](../README.md) · [简体中文](../README.zh-CN.md) · [Compatibility matrix](compatibility.md)
 
+rwget rewrites Wget in Rust and adds native SOCKS5 support for HTTP and HTTPS. Jump to [SOCKS5 and SOCKS5H examples](#http-socks5-and-socks5h-proxies) to choose where the destination hostname is resolved.
+
 ## Prerequisites & Building on Windows (GNU Toolchain)
 
 ### Prerequisites
@@ -97,6 +99,8 @@ One-off overrides with `--no-config`, `--config`, or `-e` (applied strictly in a
 ```
 
 ### HTTP, SOCKS5, and SOCKS5H Proxies
+
+Choose the setting by the destination URL (`http_proxy` or `https_proxy`). The scheme in its value selects the proxy protocol. Both SOCKS modes work in the same `wget.exe` and support username/password authentication.
 
 - `http://host:port` — HTTP forward proxy for HTTP targets and `CONNECT` tunneling for HTTPS targets.
 - `socks5://host[:port]` (default port `1080`) — **local DNS resolution** (`ATYP=0x01`/`0x04` sent to proxy; TLS SNI & hostname check remain anchored to the original hostname).

@@ -1,10 +1,22 @@
-# rwget
+# rwget — Wget rewritten in Rust with native SOCKS5 support
 
 [简体中文](README.zh-CN.md) · [Usage guide](docs/usage.md) · [Compatibility matrix](docs/compatibility.md) · [MIT license](LICENSE)
 
-**rwget** is a command-line downloader for Windows x64 written in Rust. It builds a standalone `wget.exe` for downloading files, mirroring websites, and capturing HTTP exchanges in WARC archives. It runs with Windows system DLLs and supports SOCKS5H directly.
+**rwget** is an independent **Rust rewrite of Wget** for Windows x64. It keeps familiar GNU Wget commands and adds **built-in SOCKS5 and SOCKS5H proxy support** for HTTP and HTTPS downloads.
 
-The command line follows GNU Wget 1.20.3 conventions. This is an independent project. Run `wget.exe --version` to check which implementation your shell found.
+A single `wget.exe` handles both proxy modes. Use `socks5://` to resolve the destination hostname on your computer or `socks5h://` to let the proxy resolve it.
+
+```powershell
+# SOCKS5 — local DNS
+wget.exe -e https_proxy=socks5://127.0.0.1:1080 https://example.com/
+
+# SOCKS5H — proxy-side DNS
+wget.exe -e https_proxy=socks5h://127.0.0.1:1080 https://example.com/
+```
+
+Replace `127.0.0.1:1080` with your SOCKS5 proxy address. For an HTTP URL, set `http_proxy` instead of `https_proxy`. See the [proxy guide](docs/usage.md#http-socks5-and-socks5h-proxies) for configuration examples.
+
+The standalone executable also supports resumable downloads, website mirroring, and WARC archives. Run `wget.exe --version` to check that your shell found rwget.
 
 ## Quick start
 
@@ -22,14 +34,11 @@ To use it from any directory, copy `target\release\wget.exe` to a directory on y
 
 ## Everyday commands
 
-The examples below assume `wget.exe` is on `PATH`. Replace the sample URLs and proxy address with your own.
+The examples below assume `wget.exe` is on `PATH`. Replace the sample URLs with your own.
 
 ```powershell
 # Resume a file, retry up to five attempts, and set a 30-second timeout
 wget.exe -c -t 5 -T 30 https://example.com/archive.zip
-
-# Resolve the target hostname at the SOCKS5H proxy
-wget.exe -e https_proxy=socks5h://127.0.0.1:1080 https://example.com/
 
 # Read one URL per line and save the files under downloads
 wget.exe -i urls.txt -P downloads

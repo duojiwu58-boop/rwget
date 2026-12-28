@@ -1,10 +1,22 @@
-# rwget
+# rwget — 用 Rust 重写 Wget，原生支持 SOCKS5
 
 [English](README.md) · [详细用法](docs/usage.md) · [兼容性清单](docs/compatibility.md) · [MIT 许可证](LICENSE)
 
-**rwget** 是用 Rust 编写的 Windows x64 命令行下载工具。编译后只需一个 `wget.exe`，就能下载文件、镜像网站、保存 WARC 网页档案。运行时只依赖 Windows 系统 DLL。
+**rwget 用 Rust 重写了 Wget，并为 HTTP 和 HTTPS 下载新增了原生 SOCKS5 代理支持。** 这个独立项目面向 Windows x64，保留了 GNU Wget 常用的命令行参数。
 
-项目沿用 GNU Wget 1.20.3 常见的命令行用法，并提供 SOCKS5H 代理支持。它是独立实现，与 GNU Wget 的部分行为存在差异，详见[兼容性清单](docs/compatibility.md)。
+同一个 `wget.exe` 支持两种代理模式。用 `socks5://` 时，由本机解析目标域名。用 `socks5h://` 时，由代理服务器解析目标域名。
+
+```powershell
+# SOCKS5，使用本机 DNS
+wget.exe -e https_proxy=socks5://127.0.0.1:1080 https://example.com/
+
+# SOCKS5H，使用代理端 DNS
+wget.exe -e https_proxy=socks5h://127.0.0.1:1080 https://example.com/
+```
+
+将 `127.0.0.1:1080` 换成你的 SOCKS5 代理地址。下载 HTTP 网址时，把 `https_proxy` 换成 `http_proxy`。更多示例见[代理配置指南](docs/usage.md#http-socks5-and-socks5h-proxies)。
+
+编译后只需一个 `wget.exe`，还能断点续传、镜像网站和保存 WARC 网页档案。与 GNU Wget 1.20.3 的行为差异见[兼容性清单](docs/compatibility.md)。
 
 ## 从源码开始
 
@@ -24,14 +36,11 @@ cargo build --release --locked
 
 ## 常用场景
 
-以下命令假定已将程序加入 `PATH`。请将示例网址、代理地址和端口换成实际值。
+以下命令假定已将程序加入 `PATH`。请将示例网址换成实际值。
 
 ```powershell
 # 断点续传，最多尝试 5 次，超时 30 秒
 wget.exe -c -t 5 -T 30 https://example.com/archive.zip
-
-# 交给 SOCKS5H 代理解析目标域名
-wget.exe -e https_proxy=socks5h://127.0.0.1:1080 https://example.com/
 
 # 批量下载，urls.txt 每行一个网址
 wget.exe -i urls.txt -P downloads
@@ -46,7 +55,7 @@ wget.exe --warc-file=capture --warc-cdx https://example.com/
 ## 使用提示
 
 - **续传**　`-c` 下载中断后，保留同目录的 `.rwget.part` 和 `.rwget.state` 文件，重新执行原命令。服务器明确返回不同的资源验证器时，程序会拒绝拼接。
-- **代理**　HTTP 和 HTTPS 支持 HTTP、SOCKS5 和 SOCKS5H 代理。`socks5://` 由本机解析目标域名，`socks5h://` 由代理解析。代理握手失败时会停止请求。
+- **代理**　除 SOCKS5 和 SOCKS5H 外，还支持 HTTP 代理。代理握手失败时会停止请求，不会自动改为直连。
 - **FTP 和 FTPS**　支持主动与被动模式、目录列表和时间戳检查。FTP 和 FTPS 不支持 SOCKS 代理。
 - **配置**　可以使用用户目录下的 `.wgetrc` 或程序旁的 `wget.ini`。排查配置问题时，可用 `--no-config --no-proxy` 同时排除配置文件和代理的影响。
 - **归档**　WARC 可以包含响应正文和私有数据。反馈问题前，请清理日志或档案中的密码、Cookie 和内部网址。
