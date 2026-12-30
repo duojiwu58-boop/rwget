@@ -28,7 +28,9 @@ use url::Url;
 use crate::cli::{OutputDocument, RestrictFileNames};
 use crate::config::Options;
 use crate::error::{RwgetError, WgetExitCode};
-use crate::resume::{is_part_in_use, try_lock_part, ResumeCheckpoint};
+use crate::resume::{
+    load_resume_state, lock_existing_part, save_resume_state_atomic, ResumeCheckpoint, ResumeState,
+};
 
 /// Default fallback filename when a URL has an empty path or trailing `/`.
 pub const DEFAULT_INDEX_FILENAME: &str = "index.html";
@@ -1053,6 +1055,53 @@ pub(crate) fn private_file_options() -> OpenOptions {
     options
 }
 
+/// Publish a staged prefix with its lock already held. Keep any previous
+/// file locked until the new one has taken its place.
+fn publish_part(
+    file: &File,
+    temp: &Path,
+    part: &Path,
+    state_path: &Path,
+    state: &ResumeState,
+) -> io::Result<bool> {
+    if temp == part {
+        return Ok(true);
+    }
+    let previous = match lock_existing_part(part) {
+        Ok(Some(old)) => old,
+        Ok(None) => {
+            // Reserve the name exclusively even on filesystems without hard links.
+            let reserved = match private_file_options().create_new(true).open(part) {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+                Err(err) => return Err(err),
+            };
+            reserved.try_lock().map_err(io::Error::from)?;
+            reserved
+        }
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if load_resume_state(state_path).is_some_and(|saved| {
+        saved.prefer_over(state)
+            && previous
+                .metadata()
+                .is_ok_and(|m| m.len() >= saved.bytes_written)
+    }) {
+        return Ok(false);
+    }
+    file.try_lock().map_err(io::Error::from)?;
+    // Invalidate the old metadata before exposing different bytes at this path.
+    let result = match fs::remove_file(state_path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => fs::rename(temp, part).map(|()| true),
+    };
+    if result.is_err() {
+        let _ = file.unlock();
+    }
+    result
+}
+
 impl StagedFile {
     /// Creates a new exclusive (`create_new(true)`) sibling temporary file in `target_dir`.
     ///
@@ -1191,25 +1240,50 @@ impl StagedFile {
         let (Some(checkpoint), Some(file)) = (self.checkpoint.as_mut(), self.file.as_ref()) else {
             return;
         };
+        if !matches!(
+            publish_part(
+                file,
+                &self.temp_path,
+                &checkpoint.part_path,
+                &checkpoint.state_path,
+                &checkpoint.state
+            ),
+            Ok(true)
+        ) {
+            checkpoint.reschedule();
+            return;
+        }
         if self.temp_path != checkpoint.part_path {
-            // Keep an older partial file while it holds more data than this transfer.
-            let keeps_older = fs::metadata(&checkpoint.part_path)
-                .is_ok_and(|meta| meta.len() >= checkpoint.bytes_written());
-            if keeps_older || is_part_in_use(&checkpoint.part_path) {
-                checkpoint.reschedule();
-                return;
-            }
-            // The old state describes other bytes; never let it pair with the new file.
-            let _ = fs::remove_file(&checkpoint.state_path);
-            if fs::rename(&self.temp_path, &checkpoint.part_path).is_err() {
-                checkpoint.reschedule();
-                return;
-            }
             self.temp_path.clone_from(&checkpoint.part_path);
-            try_lock_part(file);
         }
         checkpoint.save(file);
         checkpoint.reschedule();
+    }
+
+    /// Final failure save follows the same replacement rules as periodic checkpoints.
+    pub(crate) fn persist_resume(
+        mut self,
+        part: &Path,
+        state_path: &Path,
+        state: &ResumeState,
+    ) -> Result<(), RwgetError> {
+        self.flush_with_mtime(None)?;
+        let file = self.file.as_ref().expect("open staged file");
+        let saved =
+            publish_part(file, &self.temp_path, part, state_path, state).map_err(|err| {
+                RwgetError::new(
+                    WgetExitCode::FileIoError,
+                    format!(
+                        "rwget: Cannot persist partial file '{}': {err}",
+                        part.display()
+                    ),
+                )
+            })?;
+        if saved {
+            self.committed = true;
+            save_resume_state_atomic(state_path, state)?;
+        }
+        Ok(())
     }
 
     /// Flushes, closes the handle, and atomically moves the temporary file to `dest_path`
@@ -1218,9 +1292,9 @@ impl StagedFile {
     /// Does nothing when another process is writing `dest_path`; returns whether it was saved.
     pub fn persist_to(mut self, dest_path: &Path) -> Result<bool, RwgetError> {
         self.flush_and_close()?;
-        if is_part_in_use(dest_path) {
+        let Ok(_guard) = lock_existing_part(dest_path) else {
             return Ok(false);
-        }
+        };
         if self.temp_path == dest_path {
             self.committed = true;
             return Ok(true);
@@ -1254,7 +1328,16 @@ impl StagedFile {
         unlink: bool,
         mtime: Option<SystemTime>,
     ) -> Result<PathBuf, RwgetError> {
-        self.flush_and_close_with_mtime(mtime)?;
+        if self
+            .checkpoint
+            .as_ref()
+            .is_some_and(|cp| cp.part_path == self.temp_path)
+        {
+            // Keep the shared part locked until the rename completes.
+            self.flush_with_mtime(mtime)?;
+        } else {
+            self.flush_and_close_with_mtime(mtime)?;
+        }
         prepare_replace_destination(target_path, backups, unlink)?;
 
         fs::rename(&self.temp_path, target_path).map_err(|err| {
@@ -1345,7 +1428,15 @@ impl StagedFile {
     }
 
     fn flush_and_close_with_mtime(&mut self, mtime: Option<SystemTime>) -> Result<(), RwgetError> {
-        if let Some(mut file) = self.file.take() {
+        self.flush_with_mtime(mtime)?;
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+        }
+        Ok(())
+    }
+
+    fn flush_with_mtime(&mut self, mtime: Option<SystemTime>) -> Result<(), RwgetError> {
+        if let Some(file) = self.file.as_mut() {
             file.flush().map_err(|err| {
                 RwgetError::new(
                     WgetExitCode::FileIoError,
@@ -1358,10 +1449,6 @@ impl StagedFile {
             if let Some(ts) = mtime {
                 let _ = file.set_modified(ts);
             }
-            // Windows may release a lock late after close, so unlock explicitly.
-            let _ = file.unlock();
-            // Explicitly drop the handle before rename/hard_link (mandatory on Windows).
-            drop(file);
         }
         Ok(())
     }
@@ -1395,15 +1482,13 @@ impl Write for StagedFile {
 
 impl Drop for StagedFile {
     fn drop(&mut self) {
-        // Close handle before removing the file on Windows.
-        let _ = self.file.take();
         if !self.committed {
-            let _ = fs::remove_file(&self.temp_path);
             if let Some(checkpoint) = &self.checkpoint {
                 if self.temp_path == checkpoint.part_path {
                     let _ = fs::remove_file(&checkpoint.state_path);
                 }
             }
+            let _ = fs::remove_file(&self.temp_path);
         }
     }
 }
@@ -1423,28 +1508,17 @@ impl PartFile {
     /// Opens an existing `<target>.rwget.part` for appending AFTER verifying its on-disk
     /// length matches `expected_len` exactly.
     pub fn open_append(part_path: &Path, expected_len: u64) -> Result<Self, RwgetError> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .open(part_path)
+        let mut file = lock_existing_part(part_path)
+            .and_then(|file| file.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)))
             .map_err(|err| {
                 RwgetError::new(
                     WgetExitCode::FileIoError,
                     format!(
-                        "rwget: Cannot open partial file '{}' for resume: {err}",
+                        "rwget: Cannot lock partial file '{}' for resume: {err}",
                         part_path.display()
                     ),
                 )
             })?;
-
-        if !try_lock_part(&file) {
-            return Err(RwgetError::new(
-                WgetExitCode::FileIoError,
-                format!(
-                    "rwget: Partial file '{}' is being written by another process",
-                    part_path.display()
-                ),
-            ));
-        }
 
         let actual_len = file
             .metadata()
@@ -1486,6 +1560,25 @@ impl PartFile {
         })
     }
 
+    /// Recheck identity under the same lock used for writing and committing.
+    pub(crate) fn open_verified(
+        part_path: &Path,
+        state_path: &Path,
+        expected: &ResumeState,
+    ) -> Result<Self, RwgetError> {
+        let part = Self::open_append(part_path, expected.bytes_written)?;
+        if load_resume_state(state_path).as_ref() != Some(expected) {
+            return Err(RwgetError::new(
+                WgetExitCode::FileIoError,
+                format!(
+                    "rwget: Resume state '{}' changed during download",
+                    state_path.display()
+                ),
+            ));
+        }
+        Ok(part)
+    }
+
     /// Updates `<target>.rwget.state` periodically while appending.
     pub(crate) fn enable_checkpoint(&mut self, checkpoint: ResumeCheckpoint) {
         self.checkpoint = Some(checkpoint);
@@ -1493,7 +1586,11 @@ impl PartFile {
 
     /// Flushes and closes the file handle while keeping `<target>.rwget.part` intact on disk.
     pub fn flush_and_close(mut self) -> Result<(), RwgetError> {
-        self.close_inner()
+        self.flush_partial()?;
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+        }
+        Ok(())
     }
 
     /// Best-effort rollback truncating `<target>.rwget.part` back to `original_len` and
@@ -1526,7 +1623,11 @@ impl PartFile {
         unlink: bool,
         mtime: Option<SystemTime>,
     ) -> Result<PathBuf, RwgetError> {
-        self.close_inner_with_mtime(mtime)?;
+        self.flush_partial()?;
+        if let (Some(file), Some(ts)) = (&self.file, mtime) {
+            let _ = file.set_modified(ts);
+        }
+        // Hold the lock through the rename. Rust opens Windows files with delete sharing.
         prepare_replace_destination(target_path, backups, unlink)?;
         fs::rename(&self.part_path, target_path).map_err(|err| {
             RwgetError::new(
@@ -1540,28 +1641,16 @@ impl PartFile {
         Ok(target_path.to_path_buf())
     }
 
-    fn close_inner(&mut self) -> Result<(), RwgetError> {
-        self.close_inner_with_mtime(None)
-    }
-
-    fn close_inner_with_mtime(&mut self, mtime: Option<SystemTime>) -> Result<(), RwgetError> {
-        if let Some(mut file) = self.file.take() {
-            file.flush().map_err(|err| {
-                RwgetError::new(
-                    WgetExitCode::FileIoError,
-                    format!(
-                        "rwget: Failed flushing partial file '{}': {err}",
-                        self.part_path.display()
-                    ),
-                )
-            })?;
-            if let Some(ts) = mtime {
-                let _ = file.set_modified(ts);
-            }
-            let _ = file.unlock();
-            drop(file);
-        }
-        Ok(())
+    pub(crate) fn flush_partial(&mut self) -> Result<(), RwgetError> {
+        self.flush().map_err(|err| {
+            RwgetError::new(
+                WgetExitCode::FileIoError,
+                format!(
+                    "rwget: Failed flushing partial file '{}': {err}",
+                    self.part_path.display()
+                ),
+            )
+        })
     }
 }
 

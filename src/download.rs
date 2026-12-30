@@ -32,8 +32,8 @@ use crate::cookies::CookieJar;
 use crate::error::{ErrorDetail, ExitStatusTracker, RwgetError, WgetExitCode};
 use crate::output::{
     adjust_filename_for_content_type, display_path_relative, parse_content_disposition,
-    plan_output, prepare_replace_destination, sanitize_filename_with_options,
-    verify_child_path_inside_dir, OutputPlan, PartFile, StagedFile,
+    plan_output, sanitize_filename_with_options, verify_child_path_inside_dir, OutputPlan,
+    PartFile, StagedFile,
 };
 use crate::proxy;
 use crate::resume::{
@@ -913,6 +913,27 @@ where
 
     let policy = RetryPolicy::from_options(options);
     let mut partial = init_partial_state(&output_plan, &initial_url);
+    // -E learns the final name from the response. On restart only consider
+    // sidecars bound to this URL, never an unrelated existing .html/.css file.
+    if options.adjust_extension
+        && options.output_document.is_none()
+        && matches!(output_plan, OutputPlan::ResumeFile { .. })
+        && !matches!(partial.backing, ActiveFileBacking::OnDiskSidecar { .. })
+    {
+        for mime in ["text/html", "text/css"] {
+            let adjusted =
+                maybe_adjust_output_plan(options, &output_plan, Some(mime), effective_cwd)?;
+            if adjusted == output_plan {
+                continue;
+            }
+            let candidate = init_partial_state(&adjusted, &initial_url);
+            if matches!(candidate.backing, ActiveFileBacking::OnDiskSidecar { .. }) {
+                partial = candidate;
+                partial.resolved_plan = Some(adjusted);
+                break;
+            }
+        }
+    }
     let mut active_headers = build_initial_headers(options);
     let mut current_url = initial_url.clone();
     let mut total_redirects_followed: usize = 0;
@@ -1073,7 +1094,7 @@ struct PartialTransferState {
     /// Full remote resource total length (NOT slice length).
     expected_total: Option<u64>,
     validator: ResourceValidator,
-    /// Post-header output plan resolved when `InMemoryStaged` was opened (preserves
+    /// Actual output plan for a staged transfer or a recovered adjusted filename (preserves
     /// `--trust-server-names` / `--content-disposition` / `-E` across retries).
     resolved_plan: Option<OutputPlan>,
 }
@@ -1087,6 +1108,15 @@ impl PartialTransferState {
             expected_total: None,
             validator: ResourceValidator::default(),
             resolved_plan: None,
+        }
+    }
+
+    fn resume_state(&self, initial_url: &Url) -> ResumeState {
+        ResumeState {
+            url: sanitize_url_for_state(initial_url),
+            bytes_written: self.bytes_written,
+            expected_total: self.expected_total,
+            validator: self.validator.clone(),
         }
     }
 
@@ -1171,16 +1201,13 @@ fn finalize_failed_partial(
                 }
                 let part_path = sidecar_part_path(target_path);
                 let state_path = sidecar_state_path(target_path);
-                if !staged.persist_to(&part_path)? {
-                    return Ok(());
-                }
                 let state = ResumeState {
                     url: sanitize_url_for_state(initial_url),
                     bytes_written,
                     expected_total,
                     validator,
                 };
-                save_resume_state_atomic(&state_path, &state)?;
+                staged.persist_resume(&part_path, &state_path, &state)?;
             }
         }
     }
@@ -2845,33 +2872,18 @@ async fn handle_full_file_response<E: Write>(
     )
     .await;
 
+    let stream_res = stream_res.and_then(|()| {
+        if let Some(exp) = expected_wire_len.filter(|&exp| wire_bytes_received < exp) {
+            return Err(RwgetError::with_detail(
+                WgetExitCode::NetworkError,
+                ErrorDetail::TransientNetwork,
+                format!("rwget: connection closed prematurely at byte {wire_bytes_received}/{exp}"),
+            ));
+        }
+        Ok(())
+    });
     match stream_res {
         Ok(()) => {
-            if let Some(exp) = expected_wire_len {
-                if wire_bytes_received < exp {
-                    if !is_decompressing && !options.save_headers && body_bytes_written > 0 {
-                        let _ = staged.flush();
-                        *partial = PartialTransferState {
-                            backing: ActiveFileBacking::InMemoryStaged(staged),
-                            remote_base_offset: skip_prefix_bytes,
-                            bytes_written: body_bytes_written,
-                            expected_total: expected_wire_len,
-                            validator: fresh_validator,
-                            resolved_plan: Some(effective_plan),
-                        };
-                    } else if skip_prefix_bytes > 0 {
-                        *partial = PartialTransferState::fresh();
-                    }
-                    return Err(RwgetError::with_detail(
-                        WgetExitCode::NetworkError,
-                        ErrorDetail::TransientNetwork,
-                        format!(
-                            "rwget: connection closed prematurely at byte {wire_bytes_received}/{exp}"
-                        ),
-                    ));
-                }
-            }
-
             let total_output_bytes = header_bytes_written.saturating_add(body_bytes_written);
             let expected_output_len =
                 expected_wire_len.map(|w| w.saturating_sub(skip_prefix_bytes));
@@ -2912,7 +2924,7 @@ async fn handle_full_file_response<E: Write>(
         Err(err) => {
             if !is_decompressing && !options.save_headers && body_bytes_written > 0 {
                 let _ = staged.flush();
-                *partial = PartialTransferState {
+                let incoming = PartialTransferState {
                     backing: ActiveFileBacking::InMemoryStaged(staged),
                     remote_base_offset: skip_prefix_bytes,
                     bytes_written: body_bytes_written,
@@ -2920,6 +2932,17 @@ async fn handle_full_file_response<E: Write>(
                     validator: fresh_validator,
                     resolved_plan: Some(effective_plan),
                 };
+                // A retry can ignore Range more than once before the final failure
+                // save. Do not drop a longer staged prefix from an earlier attempt.
+                let keep_previous = matches!(output_plan, OutputPlan::ResumeFile { .. })
+                    && matches!(partial.backing, ActiveFileBacking::InMemoryStaged(_))
+                    && partial.resolved_plan == incoming.resolved_plan
+                    && partial
+                        .resume_state(initial_url)
+                        .prefer_over(&incoming.resume_state(initial_url));
+                if !keep_previous {
+                    *partial = incoming;
+                }
             } else if skip_prefix_bytes > 0 {
                 *partial = PartialTransferState::fresh();
             }
@@ -3257,9 +3280,16 @@ async fn handle_partial_content_response<E: Write>(
         partial.backing,
         ActiveFileBacking::OnDiskSidecar { .. } | ActiveFileBacking::OnDiskExistingTarget { .. }
     ) {
+        // A 206 may omit Content-Type under If-Range. Reuse the recorded
+        // extension in that case, but still check any explicit naming headers.
+        let base_plan = if content_type.is_none() {
+            partial.resolved_plan.as_ref().unwrap_or(output_plan)
+        } else {
+            output_plan
+        };
         let effective_plan = resolve_final_output_plan(
             options,
-            output_plan,
+            base_plan,
             initial_url,
             current_url,
             response.headers(),
@@ -3308,10 +3338,12 @@ async fn handle_partial_content_response<E: Write>(
         };
         let loaded_target: Option<&Path> = match &partial.backing {
             ActiveFileBacking::OnDiskExistingTarget { target_path } => Some(target_path.as_path()),
-            ActiveFileBacking::OnDiskSidecar { .. } => match output_plan {
-                OutputPlan::ResumeFile { target_path, .. } => Some(target_path.as_path()),
-                _ => None,
-            },
+            ActiveFileBacking::OnDiskSidecar { .. } => {
+                match partial.resolved_plan.as_ref().unwrap_or(output_plan) {
+                    OutputPlan::ResumeFile { target_path, .. } => Some(target_path.as_path()),
+                    _ => None,
+                }
+            }
             _ => None,
         };
         if let (Some(resolved), Some(loaded)) = (resolved_target, loaded_target) {
@@ -3356,9 +3388,12 @@ async fn handle_partial_content_response<E: Write>(
             part_path,
             state_path,
         } => {
-            partial.validator.merge_from_headers(response.headers());
-            partial.expected_total = Some(validated.total);
-            let mut part_file = match PartFile::open_append(&part_path, partial.bytes_written) {
+            let output_plan = partial.resolved_plan.as_ref().unwrap_or(output_plan);
+            let mut part_file = match PartFile::open_verified(
+                &part_path,
+                &state_path,
+                &partial.resume_state(initial_url),
+            ) {
                 Ok(pf) => pf,
                 Err(err) => {
                     partial.backing = ActiveFileBacking::OnDiskSidecar {
@@ -3369,6 +3404,8 @@ async fn handle_partial_content_response<E: Write>(
                 }
             };
 
+            partial.validator.merge_from_headers(response.headers());
+            partial.expected_total = Some(validated.total);
             if let OutputPlan::ResumeFile { target_path, .. } = output_plan {
                 part_file.enable_checkpoint(ResumeCheckpoint::new(
                     target_path,
@@ -3445,14 +3482,8 @@ async fn handle_partial_content_response<E: Write>(
                 }
                 Ok(()) => {
                     // Premature EOF or partial sub-range shorter than full `validated.total`.
-                    part_file.flush_and_close()?;
-                    let state = ResumeState {
-                        url: sanitize_url_for_state(initial_url),
-                        bytes_written: partial.bytes_written,
-                        expected_total: partial.expected_total,
-                        validator: partial.validator.clone(),
-                    };
-                    save_resume_state_atomic(&state_path, &state)?;
+                    part_file.flush_partial()?;
+                    save_resume_state_atomic(&state_path, &partial.resume_state(initial_url))?;
                     partial.backing = ActiveFileBacking::OnDiskSidecar {
                         part_path,
                         state_path,
@@ -3468,16 +3499,8 @@ async fn handle_partial_content_response<E: Write>(
                     ))
                 }
                 Err(err) => {
-                    let _ = part_file.flush_and_close();
-                    if received_this_resp > 0 {
-                        let state = ResumeState {
-                            url: sanitize_url_for_state(initial_url),
-                            bytes_written: partial.bytes_written,
-                            expected_total: partial.expected_total,
-                            validator: partial.validator.clone(),
-                        };
-                        let _ = save_resume_state_atomic(&state_path, &state);
-                    }
+                    part_file.flush_partial()?;
+                    save_resume_state_atomic(&state_path, &partial.resume_state(initial_url))?;
                     partial.backing = ActiveFileBacking::OnDiskSidecar {
                         part_path,
                         state_path,
@@ -3889,27 +3912,24 @@ async fn handle_range_not_satisfiable<E: Write>(
             part_path,
             state_path,
         } => {
-            let target_path = match output_plan {
+            let target_path = match partial.resolved_plan.as_ref().unwrap_or(output_plan) {
                 OutputPlan::ResumeFile { target_path, .. } => target_path,
                 _ => unreachable!("OnDiskSidecar only used with ResumeFile"),
             };
-            if let Some(ts) = server_mtime {
-                if let Ok(file) = OpenOptions::new().write(true).open(&part_path) {
-                    let _ = file.set_modified(ts);
-                }
-            }
-            prepare_replace_destination(target_path, options.backups, options.unlink)?;
-            fs::rename(&part_path, target_path).map_err(|err| {
-                RwgetError::new(
-                    WgetExitCode::FileIoError,
-                    format!(
-                        "rwget: Cannot commit verified file '{}': {err}",
-                        target_path.display()
-                    ),
-                )
-            })?;
+            // The request (and possibly a HEAD probe) ran without holding a file lock.
+            let file = PartFile::open_verified(
+                &part_path,
+                &state_path,
+                &partial.resume_state(initial_url),
+            )?;
+            let saved = file.commit_replace_with_options(
+                target_path,
+                options.backups,
+                options.unlink,
+                server_mtime,
+            )?;
             let _ = fs::remove_file(&state_path);
-            target_path.clone()
+            saved
         }
         ActiveFileBacking::InMemoryStaged(staged) => {
             let commit_plan = partial.resolved_plan.as_ref().unwrap_or(output_plan);

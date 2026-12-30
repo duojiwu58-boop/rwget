@@ -13,7 +13,7 @@
 //!   known total length, and `Content-Length` before appending a single byte.
 
 use std::fmt;
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -539,6 +539,30 @@ pub struct ResumeState {
     pub validator: ResourceValidator,
 }
 
+impl ResumeState {
+    /// A shorter restart can supersede a valid prefix only if it describes
+    /// a different resource or conflicts with the recorded version.
+    pub(crate) fn prefer_over(&self, incoming: &Self) -> bool {
+        fn compatible<T: Eq>(a: &Option<T>, b: &Option<T>) -> bool {
+            !matches!((a, b), (Some(a), Some(b)) if a != b)
+        }
+        self.url == incoming.url
+            && self.bytes_written >= incoming.bytes_written
+            && self
+                .expected_total
+                .is_none_or(|total| self.bytes_written <= total)
+            && incoming
+                .expected_total
+                .is_none_or(|total| self.bytes_written <= total)
+            && compatible(&self.expected_total, &incoming.expected_total)
+            && compatible(&self.validator.strong_etag, &incoming.validator.strong_etag)
+            && compatible(
+                &self.validator.last_modified,
+                &incoming.validator.last_modified,
+            )
+    }
+}
+
 /// Returns the sibling partial-data staging path `<target>.rwget.part` (lossless `OsString`).
 pub fn sidecar_part_path(target_path: &Path) -> PathBuf {
     let mut os = target_path.as_os_str().to_os_string();
@@ -643,27 +667,42 @@ pub fn load_resume_state(state_path: &Path) -> Option<ResumeState> {
 /// process is still writing them.
 pub fn remove_sidecar_files(target_path: &Path) {
     let part_path = sidecar_part_path(target_path);
-    if is_part_in_use(&part_path) {
-        return;
+    // Keep the old file locked through cleanup. A missing part can also mean
+    // another process just committed it, so never unlink a new file by name.
+    match lock_existing_part(&part_path) {
+        Ok(Some(_guard)) => {
+            let _ = fs::remove_file(sidecar_state_path(target_path));
+            let _ = fs::remove_file(part_path);
+        }
+        Ok(None) => {
+            let _ = fs::remove_file(sidecar_state_path(target_path));
+        }
+        Err(_) => {}
     }
-    let _ = fs::remove_file(part_path);
-    let _ = fs::remove_file(sidecar_state_path(target_path));
 }
 
-/// Takes the advisory lock marking a `.rwget.part` as being written. Returns `false` only
-/// when another handle holds it; filesystems without locking support count as unlocked.
-pub(crate) fn try_lock_part(file: &File) -> bool {
-    !matches!(file.try_lock(), Err(TryLockError::WouldBlock))
-}
-
-/// Returns `true` when another transfer currently writes `part_path`.
-pub(crate) fn is_part_in_use(part_path: &Path) -> bool {
-    let Ok(file) = fs::OpenOptions::new().write(true).open(part_path) else {
-        return false;
-    };
-    let in_use = !try_lock_part(&file);
-    let _ = file.unlock();
-    in_use
+/// Open an existing part without truncating it. Keep the returned handle alive
+/// until both the data and its state have been updated.
+pub(crate) fn lock_existing_part(path: &Path) -> io::Result<Option<File>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => return Err(io::Error::other("not a regular partial file")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+        Ok(_) => {}
+    }
+    let file = fs::OpenOptions::new().write(true).open(path)?;
+    file.try_lock().map_err(io::Error::from)?;
+    // Another writer could have replaced the path between open and try_lock.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = file.metadata()?;
+        let current = fs::metadata(path)?;
+        if (opened.dev(), opened.ino()) != (current.dev(), current.ino()) {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+    }
+    Ok(Some(file))
 }
 
 /// Delay before the first on-disk checkpoint, so short downloads never pay for one.
@@ -676,7 +715,7 @@ const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
 pub(crate) struct ResumeCheckpoint {
     pub(crate) part_path: PathBuf,
     pub(crate) state_path: PathBuf,
-    state: ResumeState,
+    pub(crate) state: ResumeState,
     next_due: Instant,
 }
 
@@ -706,10 +745,6 @@ impl ResumeCheckpoint {
     pub(crate) fn advance(&mut self, written: usize) -> bool {
         self.state.bytes_written = self.state.bytes_written.saturating_add(written as u64);
         Instant::now() >= self.next_due
-    }
-
-    pub(crate) fn bytes_written(&self) -> u64 {
-        self.state.bytes_written
     }
 
     /// Resets the recorded length after the file was truncated back to `len`.
@@ -764,19 +799,14 @@ pub fn inspect_resume_source(target_path: &Path, initial_url: &Url) -> ResumeOri
     let state_path = sidecar_state_path(target_path);
     let expected_url = sanitize_url_for_state(initial_url);
 
-    if let Some(state) = load_resume_state(&state_path) {
-        if state.url == expected_url
-            && state.bytes_written > 0
-            && trim_part_to(&part_path, state.bytes_written)
-        {
-            return ResumeOrigin::Sidecar {
-                part_path,
-                state_path,
-                bytes_written: state.bytes_written,
-                validator: state.validator,
-                expected_total: state.expected_total,
-            };
-        }
+    if let Some(state) = inspect_sidecar(&part_path, &state_path, &expected_url) {
+        return ResumeOrigin::Sidecar {
+            part_path,
+            state_path,
+            bytes_written: state.bytes_written,
+            validator: state.validator,
+            expected_total: state.expected_total,
+        };
     }
 
     if let Ok(meta) = fs::metadata(target_path) {
@@ -791,26 +821,23 @@ pub fn inspect_resume_source(target_path: &Path, initial_url: &Url) -> ResumeOri
     ResumeOrigin::Fresh
 }
 
-/// Cuts `part_path` down to `len` bytes. Returns `false` when the file is missing, shorter,
-/// or being written by another process.
-fn trim_part_to(part_path: &Path, len: u64) -> bool {
-    match fs::metadata(part_path) {
-        Ok(meta) if meta.is_file() && meta.len() >= len => {}
-        _ => return false,
+/// Read the state and discard any tail written after the last checkpoint
+/// under one lock, so a newer transfer can never be trimmed to an older offset.
+fn inspect_sidecar(part_path: &Path, state_path: &Path, url: &str) -> Option<ResumeState> {
+    let file = lock_existing_part(part_path).ok()??;
+    let state = load_resume_state(state_path)?;
+    if state.url != url || state.bytes_written == 0 {
+        return None;
     }
-    let Ok(file) = fs::OpenOptions::new().write(true).open(part_path) else {
-        return false;
-    };
-    if !try_lock_part(&file) {
-        return false;
+    let len = file.metadata().ok()?.len();
+    if len < state.bytes_written {
+        return None;
     }
-    let trimmed = match file.metadata() {
-        Ok(meta) if meta.len() == len => true,
-        Ok(meta) if meta.len() > len => file.set_len(len).is_ok(),
-        _ => false,
-    };
+    if len > state.bytes_written {
+        file.set_len(state.bytes_written).ok()?;
+    }
     let _ = file.unlock();
-    trimmed
+    Some(state)
 }
 
 fn serialize_resume_state(state: &ResumeState) -> Result<String, RwgetError> {

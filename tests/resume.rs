@@ -222,6 +222,169 @@ fn read_request(stream: &mut TcpStream) -> Option<CapturedReq> {
 // ===========================================================================
 
 #[test]
+fn resume_rechecks_local_sidecar_after_waiting_for_response() {
+    for (status, busy) in [(206, false), (416, false), (416, true)] {
+        let sbx = Sandbox::new(&format!("resume-replaced-{status}"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a/file", listener.local_addr().unwrap());
+        let part = sbx.work_dir().join("file.rwget.part");
+        let state = sbx.work_dir().join("file.rwget.state");
+        let total = if status == 416 { 4 } else { 8 };
+        let original =
+            format!("version=1\nurl={url}\nbytes_written=4\nexpected_total={total}\netag=\"v1\"\n");
+        fs::write(&part, b"AAAA").unwrap();
+        fs::write(&state, &original).unwrap();
+
+        // Another transfer has finished saving the same number of bytes by the time
+        // the response arrives. Length and ETag alone cannot distinguish these files.
+        let other = if busy {
+            original
+        } else {
+            original.replace("/a/file", "/b/file")
+        };
+        let new_state = other.clone();
+        let dir = sbx.work_dir().to_path_buf();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_request(&mut stream).unwrap();
+            assert_eq!(req.header("Range"), Some("bytes=4-"));
+            let part = dir.join("file.rwget.part");
+            fs::write(&part, b"BBBB").unwrap();
+            fs::write(dir.join("file.rwget.state"), new_state).unwrap();
+            let guard = fs::OpenOptions::new().write(true).open(part).unwrap();
+            if busy {
+                guard.try_lock().unwrap();
+            }
+            let response = if status == 416 {
+                "416 Range Not Satisfiable\r\nContent-Range: bytes */4\r\nContent-Length: 0\r\nETag: \"v1\"\r\n\r\n"
+            } else {
+                "206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\nETag: \"v1\"\r\n\r\nAAAA"
+            };
+            write!(stream, "HTTP/1.1 {response}").unwrap();
+            // Returning the handle keeps it locked until the subprocess exits.
+            guard
+        });
+        let result = sbx.run_command(
+            wget_exe(),
+            &[
+                "--no-config",
+                "--no-hsts",
+                "--no-proxy",
+                "-c",
+                "-t",
+                "1",
+                &url,
+            ],
+            &[],
+            DEFAULT_SUBPROCESS_TIMEOUT,
+        );
+        drop(worker.join().unwrap());
+        assert_eq!(result.exit_code, Some(3), "{}", result.sanitized_stderr);
+        assert!(!sbx.work_dir().join("file").exists());
+        assert_eq!(fs::read(&part).unwrap(), b"BBBB");
+        assert_eq!(fs::read_to_string(&state).unwrap(), other);
+    }
+}
+
+#[test]
+fn resume_shorter_failed_restart_preserves_only_compatible_progress() {
+    let response = |etag: &str, body: &[u8]| ScriptAction::RawResponse {
+        status_line: "200 OK".into(),
+        headers: vec![
+            ("Content-Length".into(), "16".into()),
+            ("ETag".into(), etag.into()),
+        ],
+        body: body.to_vec(),
+    };
+    let server = ScriptedServer::start(vec![
+        response("\"v1\"", b"abcdefgh"),
+        response("\"v1\"", b"abcd"), // Shorter retry in the same process.
+        response("\"v1\"", b"ab"),   // Shorter restart in a new process.
+        response("\"v2\"", b"XY"),
+    ]);
+    let sbx = Sandbox::new("resume-shorter");
+    let url = server.url("/file");
+    for (tries, bytes, etag) in [
+        ("2", b"abcdefgh".as_slice(), "v1"),
+        ("1", b"abcdefgh", "v1"),
+        ("1", b"XY", "v2"),
+    ] {
+        let result = sbx.run_command(
+            wget_exe(),
+            &[
+                "--no-config",
+                "--no-hsts",
+                "-c",
+                "-t",
+                tries,
+                "--waitretry=0",
+                &url,
+            ],
+            &[],
+            DEFAULT_SUBPROCESS_TIMEOUT,
+        );
+        assert_eq!(result.exit_code, Some(4), "{}", result.sanitized_stderr);
+        assert_eq!(
+            fs::read(sbx.work_dir().join("file.rwget.part")).unwrap(),
+            bytes
+        );
+        let state = fs::read_to_string(sbx.work_dir().join("file.rwget.state")).unwrap();
+        assert!(state.contains(&format!("bytes_written={}\n", bytes.len())));
+        assert!(state.contains(&format!("etag=\"{etag}\"")));
+    }
+    let requests = server.finish();
+    for req in &requests[1..] {
+        assert_eq!(req.header("Range"), Some("bytes=8-"));
+    }
+}
+
+#[test]
+fn resume_adjusted_extension_finds_saved_progress_on_restart() {
+    for (mime, name) in [("text/html", "page.html"), ("text/css", "page.css")] {
+        let sbx = Sandbox::new(name);
+        let headers = vec![
+            ("Content-Type".into(), mime.into()),
+            ("ETag".into(), "\"v1\"".into()),
+        ];
+        let mut first = headers.clone();
+        first.push(("Content-Length".into(), "8".into()));
+        let mut second = headers;
+        if mime == "text/css" {
+            second.remove(0); // A 206 with If-Range can omit Content-Type.
+        }
+        second.push(("Content-Range".into(), "bytes 4-7/8".into()));
+        second.push(("Content-Length".into(), "4".into()));
+        let server = ScriptedServer::start(vec![
+            ScriptAction::RawResponse {
+                status_line: "200 OK".into(),
+                headers: first,
+                body: b"abcd".to_vec(),
+            },
+            ScriptAction::RawResponse {
+                status_line: "206 Partial Content".into(),
+                headers: second,
+                body: b"efgh".to_vec(),
+            },
+        ]);
+        let url = server.url("/page");
+        for code in [4, 0] {
+            let result = sbx.run_command(
+                wget_exe(),
+                &["--no-config", "--no-hsts", "-c", "-E", "-t", "1", &url],
+                &[],
+                DEFAULT_SUBPROCESS_TIMEOUT,
+            );
+            assert_eq!(result.exit_code, Some(code), "{}", result.sanitized_stderr);
+        }
+        let requests = server.finish();
+        assert_eq!(requests[1].header("Range"), Some("bytes=4-"));
+        assert_eq!(requests[1].header("If-Range"), Some("\"v1\""));
+        assert_eq!(fs::read(sbx.work_dir().join(name)).unwrap(), b"abcdefgh");
+        assert_eq!(sbx.list_work_files(), vec![name]);
+    }
+}
+
+#[test]
 fn interrupted_continue_saves_sidecar_and_resumes_with_strong_etag_if_range() {
     let payload = deterministic_payload(16_384, 0x11);
     let expected_sha = sha256_hex(&payload);

@@ -50,8 +50,8 @@ use crate::ftp_ls::{
 };
 use crate::output::{
     display_path_relative, existing_target_metadata, plan_directory_for_url, plan_output,
-    prepare_replace_destination, prune_empty_dirs_up_to, resolve_output_root,
-    sanitize_windows_filename, verify_child_path_inside_dir, OutputPlan, PartFile, StagedFile,
+    prune_empty_dirs_up_to, resolve_output_root, sanitize_windows_filename,
+    verify_child_path_inside_dir, OutputPlan, PartFile, StagedFile,
 };
 use crate::proxy::{self, ProxyEndpoint, ProxyRoute, ProxyScheme};
 use crate::resume::{
@@ -1231,6 +1231,8 @@ enum FtpFileBacking {
     OnDiskSidecar {
         part_path: PathBuf,
         state_path: PathBuf,
+        // Keep the writer locked across retries until the final state is saved.
+        writer: Option<PartFile>,
     },
     OnDiskExistingTarget {
         target_path: PathBuf,
@@ -1261,6 +1263,15 @@ impl FtpPartialState {
         }
     }
 
+    fn resume_state(&self, initial_url: &Url) -> ResumeState {
+        ResumeState {
+            url: sanitize_url_for_state(initial_url),
+            bytes_written: self.bytes_written,
+            expected_total: self.expected_total,
+            validator: self.validator.clone(),
+        }
+    }
+
     /// Returns the next remote byte offset to request (`remote_base_offset + bytes_written`).
     fn remote_offset(&self) -> u64 {
         self.remote_base_offset.saturating_add(self.bytes_written)
@@ -1281,6 +1292,7 @@ fn init_ftp_partial_state(output_plan: &OutputPlan, initial_url: &Url) -> FtpPar
                     backing: FtpFileBacking::OnDiskSidecar {
                         part_path,
                         state_path,
+                        writer: None,
                     },
                     remote_base_offset: 0,
                     bytes_written,
@@ -1311,34 +1323,24 @@ fn finalize_failed_ftp_partial(
 ) -> Result<(), RwgetError> {
     if let OutputPlan::ResumeFile { target_path, .. } = output_plan {
         if partial.bytes_written > 0 {
-            let part_path = sidecar_part_path(target_path);
-            let state_path = sidecar_state_path(target_path);
+            let state = partial.resume_state(initial_url);
             match partial.backing {
                 FtpFileBacking::InMemoryStaged(staged) => {
-                    if !staged.persist_to(&part_path)? {
-                        return Ok(());
-                    }
-                    let state = ResumeState {
-                        url: sanitize_url_for_state(initial_url),
-                        bytes_written: partial.bytes_written,
-                        expected_total: partial.expected_total,
-                        validator: partial.validator,
-                    };
-                    save_resume_state_atomic(&state_path, &state)?;
+                    staged.persist_resume(
+                        &sidecar_part_path(target_path),
+                        &sidecar_state_path(target_path),
+                        &state,
+                    )?;
                 }
                 FtpFileBacking::OnDiskSidecar {
-                    state_path: existing_state_path,
+                    state_path,
+                    writer: Some(mut writer),
                     ..
                 } => {
-                    let state = ResumeState {
-                        url: sanitize_url_for_state(initial_url),
-                        bytes_written: partial.bytes_written,
-                        expected_total: partial.expected_total,
-                        validator: partial.validator,
-                    };
-                    save_resume_state_atomic(&existing_state_path, &state)?;
+                    writer.flush_partial()?;
+                    save_resume_state_atomic(&state_path, &state)?;
                 }
-                FtpFileBacking::None | FtpFileBacking::OnDiskExistingTarget { .. } => {}
+                _ => {}
             }
         }
     }
@@ -1444,11 +1446,11 @@ impl ActiveFileSink {
                 part_path,
                 state_path,
             } => {
-                let _ = file.flush_and_close();
                 *partial = FtpPartialState {
                     backing: FtpFileBacking::OnDiskSidecar {
                         part_path,
                         state_path,
+                        writer: Some(file),
                     },
                     remote_base_offset,
                     bytes_written,
@@ -1466,14 +1468,19 @@ impl ActiveFileSink {
         mtime: Option<SystemTime>,
     ) -> Result<PathBuf, RwgetError> {
         match (self, output_plan) {
-            (Self::Part { file, .. }, OutputPlan::ResumeFile { target_path, .. }) => {
+            (
+                Self::Part {
+                    file, state_path, ..
+                },
+                OutputPlan::ResumeFile { target_path, .. },
+            ) => {
                 let committed = file.commit_replace_with_options(
                     target_path,
                     options.backups,
                     options.unlink,
                     mtime,
                 )?;
-                remove_sidecar_files(target_path);
+                let _ = fs::remove_file(state_path);
                 Ok(committed)
             }
             (Self::Staged(staged), OutputPlan::OverwriteFile { target_path, .. }) => staged
@@ -1506,6 +1513,7 @@ impl ActiveFileSink {
 
 fn open_file_sink(
     output_plan: &OutputPlan,
+    initial_url: &Url,
     partial: &mut FtpPartialState,
     resuming_from: u64,
 ) -> Result<ActiveFileSink, RwgetError> {
@@ -1543,8 +1551,16 @@ fn open_file_sink(
         FtpFileBacking::OnDiskSidecar {
             part_path,
             state_path,
+            writer,
         } => {
-            let file = PartFile::open_append(&part_path, resuming_from)?;
+            let file = match writer {
+                Some(file) => file,
+                None => PartFile::open_verified(
+                    &part_path,
+                    &state_path,
+                    &partial.resume_state(initial_url),
+                )?,
+            };
             Ok(ActiveFileSink::Part {
                 file,
                 part_path,
@@ -1566,6 +1582,7 @@ fn open_file_sink(
 
 fn commit_already_complete_partial(
     output_plan: &OutputPlan,
+    initial_url: &Url,
     options: &Options,
     partial: &mut FtpPartialState,
     mtime: Option<SystemTime>,
@@ -1576,30 +1593,26 @@ fn commit_already_complete_partial(
             let committed = ActiveFileSink::Staged(staged).commit(output_plan, options, mtime)?;
             Ok((committed, false))
         }
-        FtpFileBacking::OnDiskSidecar { part_path, .. } => {
-            let OutputPlan::ResumeFile { target_path, .. } = output_plan else {
-                return Err(RwgetError::new(
-                    WgetExitCode::FileIoError,
-                    "rwget: cannot commit sidecar file outside resume plan",
-                ));
+        FtpFileBacking::OnDiskSidecar {
+            part_path,
+            state_path,
+            writer,
+        } => {
+            let file = match writer {
+                Some(file) => file,
+                None => PartFile::open_verified(
+                    &part_path,
+                    &state_path,
+                    &partial.resume_state(initial_url),
+                )?,
             };
-            if let Some(ts) = mtime {
-                if let Ok(file) = fs::OpenOptions::new().write(true).open(&part_path) {
-                    let _ = file.set_modified(ts);
-                }
+            let committed = ActiveFileSink::Part {
+                file,
+                part_path,
+                state_path,
             }
-            prepare_replace_destination(target_path, options.backups, options.unlink)?;
-            fs::rename(&part_path, target_path).map_err(|err| {
-                RwgetError::new(
-                    WgetExitCode::FileIoError,
-                    format!(
-                        "rwget: Cannot commit already-complete partial file '{}': {err}",
-                        target_path.display()
-                    ),
-                )
-            })?;
-            remove_sidecar_files(target_path);
-            Ok((target_path.clone(), false))
+            .commit(output_plan, options, mtime)?;
+            Ok((committed, false))
         }
         FtpFileBacking::OnDiskExistingTarget { target_path } => {
             remove_sidecar_files(&target_path);
@@ -2003,8 +2016,13 @@ where
                 && !mdtm_conflict
             {
                 let written_bytes = partial.bytes_written;
-                let (saved_path, was_existing_target) =
-                    commit_already_complete_partial(output_plan, options, partial, commit_mtime)?;
+                let (saved_path, was_existing_target) = commit_already_complete_partial(
+                    output_plan,
+                    initial_url,
+                    options,
+                    partial,
+                    commit_mtime,
+                )?;
                 *partial = FtpPartialState::fresh();
                 if options.preserve_permissions {
                     if let Some(mode) = mode_bits {
@@ -2295,7 +2313,7 @@ where
 
             let expected_remote_total = remote_size.or(partial.expected_total);
             let used_rest = local_resume_offset > 0 || active_remote_base > 0;
-            let mut sink = open_file_sink(output_plan, partial, local_resume_offset)?;
+            let mut sink = open_file_sink(output_plan, initial_url, partial, local_resume_offset)?;
             let mut total_local_bytes = local_resume_offset;
             if active_remote_base == 0 {
                 sink.enable_checkpoint(
@@ -4053,9 +4071,8 @@ where
                 OutputPlan::OverwriteFile { .. }
                 | OutputPlan::ResumeFile { .. }
                 | OutputPlan::UniqueFile { .. } => {
-                    partial.validator.merge_from_headers(&headers);
-                    partial.expected_total = Some(validated.total);
-                    let response_validator = partial.validator.clone();
+                    let mut response_validator = partial.validator.clone();
+                    response_validator.merge_from_headers(&headers);
                     let active_remote_base = if resuming_partial {
                         partial.remote_base_offset
                     } else {
@@ -4066,7 +4083,12 @@ where
                     } else {
                         0
                     };
-                    let mut sink = match open_file_sink(output_plan, partial, local_resume_offset) {
+                    let mut sink = match open_file_sink(
+                        output_plan,
+                        initial_url,
+                        partial,
+                        local_resume_offset,
+                    ) {
                         Ok(s) => s,
                         Err(err) => {
                             let flush_res = flush_warc_on_result(
@@ -4400,7 +4422,7 @@ where
             OutputPlan::OverwriteFile { .. }
             | OutputPlan::ResumeFile { .. }
             | OutputPlan::UniqueFile { .. } => {
-                let mut sink = match open_file_sink(output_plan, partial, 0) {
+                let mut sink = match open_file_sink(output_plan, initial_url, partial, 0) {
                     Ok(s) => s,
                     Err(err) => {
                         let flush_res = flush_warc_on_result(
