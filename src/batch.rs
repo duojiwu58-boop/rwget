@@ -267,7 +267,7 @@ where
         }
     };
 
-    segments::explain_single_stream(options, &mut log);
+    segments::explain_single_stream(options, raw_urls, &mut log);
     let overlapping = scheduler::can_overlap(options, raw_urls, effective_cwd, &mut log);
     if options.recursive || options.page_requisites {
         Box::pin(mirror::run_recursive_batch(

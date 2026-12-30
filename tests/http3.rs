@@ -73,20 +73,31 @@ async fn proxied_plain_and_conflicting_requests_fail_without_any_packet() {
             let env = [("https_proxy", proxy_url.as_str())];
             let result = run(&sandbox, &ca, &["-t3", target], &env);
             assert_eq!(result.exit_code, Some(7), "{}", result.sanitized_stderr);
+            for hint in ["--http-version=2", "--no-proxy"] {
+                assert!(
+                    result.sanitized_stderr.contains(hint),
+                    "{}",
+                    result.sanitized_stderr
+                );
+            }
         }
     }
     let result = run(&sandbox, &ca, &["-t3", &plain], &[]);
     assert_eq!(result.exit_code, Some(7), "{}", result.sanitized_stderr);
     for conflict in [
-        "--secure-protocol=TLSv1_2",
-        "--post-data=x",
-        "--method=PUT",
-        "--warc-file=archive",
-        "--no-http-keep-alive",
-        "--header=Connection: close",
+        &["--secure-protocol=TLSv1_2"][..],
+        &["--post-data=x"],
+        &["--method=PUT"],
+        &["--method=GET", "--body-data=x"],
+        &["--method=GET", "--body-file=missing"],
+        &["--warc-file=archive"],
+        &["--no-http-keep-alive"],
+        &["--header=Connection: close"],
     ] {
-        let result = run(&sandbox, &ca, &[conflict, &url], &[]);
-        assert_eq!(result.exit_code, Some(2), "{conflict}");
+        let mut args = conflict.to_vec();
+        args.push(&url);
+        let result = run(&sandbox, &ca, &args, &[]);
+        assert_eq!(result.exit_code, Some(2), "{conflict:?}");
     }
     assert!(!silent.received_udp() && !silent.received_tcp());
     assert!(!proxy.received_udp() && !proxy.received_tcp());
@@ -114,6 +125,10 @@ mod with_http3 {
     use std::time::Instant;
 
     use super::*;
+    use rwget::cli::HttpVersionPolicy;
+    use rwget::proxy::ProxyRoute;
+    use rwget::tls::TlsConfig;
+    use rwget::transport::{TransportClient, TransportConfig, TransportRequest};
     use support::concurrent_http::GatedReply;
     use support::h3_server::Http3Server;
     use support::sha256::sha256_hex;
@@ -179,6 +194,86 @@ mod with_http3 {
         assert_ok(&run(&sandbox, &ca, &[&server.url("/empty")], &[]));
         let result = run(&sandbox, &ca, &[&server.url("/missing")], &[]);
         assert_eq!(result.exit_code, Some(8));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn url_fragments_stay_local() {
+        let ca = TestCa::new();
+        let config = ca.server_config(&["127.0.0.1"], &["h3"]);
+        let server = Http3Server::start(config, |req| match req.target.as_str() {
+            "/moved" => GatedReply::new(302, "").with_header("Location", "/file?q=1#part"),
+            _ => GatedReply::new(200, "ok"),
+        });
+        let sandbox = Sandbox::new("http3-fragment");
+        for path in ["/file#top", "/moved#top"] {
+            assert_ok(&run(&sandbox, &ca, &[&server.url(path)], &[]));
+        }
+        let requests = server.observed.requests();
+        let targets: Vec<_> = requests.iter().map(|req| req.target.as_str()).collect();
+        assert_eq!(targets, ["/file", "/moved", "/file?q=1"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn goaway_rejects_an_in_flight_request_on_a_reused_connection() {
+        let body = payload(1_000_003);
+        let served = body.clone();
+        let ca = TestCa::new();
+        let config = ca.server_config(&["127.0.0.1"], &["h3"]);
+        let server = Http3Server::start_with(config, true, move |req| {
+            // Keep the first stream open until the rejected job reaches a new connection.
+            GatedReply::ranged(req, &served, ETAG).with_gate("2")
+        });
+        let sandbox = Sandbox::new("http3-goaway-jobs");
+        let args = ["--jobs=2", "-t1", &server.url("/a"), &server.url("/b")];
+        assert_ok(&run(&sandbox, &ca, &args, &[]));
+        assert_eq!(server.connections(), 2);
+        assert_eq!(server.observed.peak(), 2);
+        for name in ["a", "b"] {
+            assert!(fs::read(sandbox.work_dir().join(name)).unwrap() == *body);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connections_closed_with_goaway_are_replaced() {
+        let body = payload(1_000_003);
+        let served = body.clone();
+        let ca = TestCa::new();
+        let config = ca.server_config(&["127.0.0.1"], &["h3"]);
+        let server = Http3Server::start_with(config, true, move |req| {
+            let reply = GatedReply::ranged(req, &served, ETAG);
+            match req.target.as_str() {
+                "/cut" if req.range().is_none() => reply.with_cut_after(500_000),
+                _ => reply,
+            }
+        });
+        let sandbox = Sandbox::new("http3-goaway");
+        // A later file must not spend a try on the connection that takes no more requests.
+        let args = ["-t1", &server.url("/a"), &server.url("/b")];
+        assert_ok(&run(&sandbox, &ca, &args, &[]));
+        assert_eq!(server.connections(), 2);
+        let result = run(&sandbox, &ca, &["-t2", &server.url("/cut")], &[]);
+        assert_ok(&result);
+        assert_eq!(server.connections(), 4);
+        for name in ["a", "b", "cut"] {
+            assert!(fs::read(sandbox.work_dir().join(name)).unwrap() == *body);
+        }
+    }
+
+    #[tokio::test]
+    async fn declared_length_without_a_body_is_a_clean_end() {
+        let ca = TestCa::new();
+        let config = ca.server_config(&["127.0.0.1"], &["h3"]);
+        let server = Http3Server::start(config, |_| GatedReply::new(200, "body"));
+        let client = TransportClient::new(TransportConfig {
+            tls: TlsConfig::default().with_insecure_no_check_certificate(true),
+            http_version: HttpVersionPolicy::Http3,
+            ..TransportConfig::default()
+        });
+        let url = server.url("/f").parse().unwrap();
+        let request = TransportRequest::new(http::Method::HEAD, url, ProxyRoute::Direct);
+        let mut response = client.send_once(request).await.unwrap();
+        assert_eq!(response.headers()["content-length"], "4");
+        assert_eq!(response.next_chunk().await.unwrap(), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]

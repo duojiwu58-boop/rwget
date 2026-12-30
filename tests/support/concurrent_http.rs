@@ -351,11 +351,17 @@ fn read_request(stream: &mut TcpStream, peer: SocketAddr) -> io::Result<Option<G
             (name, value.to_string())
         })
         .collect();
-    Ok(Some(GatedRequest {
+    let request = GatedRequest {
         index: 0,
         method,
         target,
         peer,
         headers,
-    }))
+    };
+    // Closing with unread input would reset the connection and could lose the response.
+    if let Some(length) = request.header("content-length") {
+        let length = length.parse().map_err(io::Error::other)?;
+        io::copy(&mut stream.take(length), &mut io::sink())?;
+    }
+    Ok(Some(request))
 }

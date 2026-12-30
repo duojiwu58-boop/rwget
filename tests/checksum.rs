@@ -164,6 +164,222 @@ fn rejected_first_download_leaves_no_resume_progress() {
     });
 }
 
+/// Progress of an earlier run plus an old target, and the check that neither has changed.
+fn with_earlier_progress(url: &str, check: impl FnOnce(&Sandbox)) {
+    let sandbox = Sandbox::new("sha256-earlier");
+    let dir = sandbox.work_dir();
+    fs::write(dir.join("file.bin"), "old").unwrap();
+    let prefix = payload()[..20_000].to_vec();
+    let state = write_sidecar(dir, "file.bin", url, &prefix, payload().len());
+    check(&sandbox);
+    assert_eq!(fs::read(dir.join("file.bin")).unwrap(), b"old");
+    assert!(fs::read(dir.join("file.bin.rwget.part")).unwrap() == prefix);
+    let kept = fs::read_to_string(dir.join("file.bin.rwget.state")).unwrap();
+    assert_eq!(kept, state);
+    let names = ["file.bin", "file.bin.rwget.part", "file.bin.rwget.state"];
+    assert_eq!(sandbox.list_work_files(), names);
+}
+
+/// The restarted transfer runs past the first checkpoint, which must not claim the part.
+#[test]
+fn slow_restart_with_a_wrong_digest_keeps_earlier_progress() {
+    // A new version ignores the range and sends everything, in two pieces.
+    let server = GatedHttpServer::start(|req| {
+        GatedReply::new(200, payload())
+            .with_header("ETag", "\"v2\"")
+            .with_pause(30_000, req.index.to_string())
+    });
+    for (index, (url, env)) in routes(&server, "/file.bin").iter().enumerate() {
+        let env: Vec<_> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        with_earlier_progress(url, |sandbox| {
+            let args = ["-c", "-t1", &digest_arg(b"other"), url];
+            thread::scope(|scope| {
+                let running = scope.spawn(|| run(sandbox, &args, &env));
+                assert!(server.wait_for_requests(index + 1));
+                thread::sleep(Duration::from_millis(1_500));
+                server.release(&index.to_string());
+                assert_mismatch(&running.join().unwrap());
+            });
+        });
+    }
+
+    // Direct FTP restarts when the server refuses REST.
+    let files = [("/file.bin".to_string(), payload())];
+    let server = FtpTestServer::start(FtpServerConfig::new(files).with_allow_rest(false));
+    let url = server.ftp_url("/file.bin");
+    with_earlier_progress(&url, |sandbox| {
+        let args = ["-c", "--limit-rate=20k", &digest_arg(b"other"), &url];
+        assert_mismatch(&run(sandbox, &args, &[]));
+    });
+}
+
+#[test]
+fn first_download_with_a_digest_still_saves_checkpoints() {
+    let server = GatedHttpServer::start(|req| {
+        GatedReply::ranged(req, &payload(), ETAG).with_pause(30_000, "rest")
+    });
+    let sandbox = Sandbox::new("sha256-checkpoint");
+    let url = server.url("/file.bin");
+    // Throttling after the second piece leaves time to see the checkpoint.
+    let args = ["-c", "--limit-rate=20k", &digest_arg(b"other"), &url];
+    thread::scope(|scope| {
+        let running = scope.spawn(|| run(&sandbox, &args, &[]));
+        assert!(server.wait_for_requests(1));
+        thread::sleep(Duration::from_millis(1_200));
+        server.release("rest");
+        let mut saved = false;
+        while !running.is_finished() {
+            saved |= sandbox.work_dir().join("file.bin.rwget.state").exists();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_mismatch(&running.join().unwrap());
+        assert!(saved, "a killed first download must stay resumable");
+    });
+    assert!(sandbox.list_work_files().is_empty());
+}
+
+#[test]
+fn mismatch_after_retries_restores_what_the_command_started_with() {
+    // The first attempt appends 10,000 bytes and breaks, then the script continues.
+    for (script, route) in [
+        ("rest", 0),
+        ("rest", 1),
+        ("restart", 0),
+        ("restart", 1),
+        ("broken restart", 0),
+        ("broken restart", 1),
+    ] {
+        let server = GatedHttpServer::start(move |req| {
+            let restarted = GatedReply::new(200, payload()).with_header("ETag", "\"v2\"");
+            match (script, req.index) {
+                (_, 0) => GatedReply::ranged(req, &payload(), ETAG).with_cut_after(10_000),
+                ("rest", _) => GatedReply::ranged(req, &payload(), ETAG),
+                ("broken restart", 1) => restarted.with_cut_after(35_000),
+                _ => restarted,
+            }
+        });
+        let (url, env) = &routes(&server, "/file.bin")[route];
+        let env: Vec<_> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        with_earlier_progress(url, |sandbox| {
+            let bad = digest_arg(b"other");
+            let args = ["-c", "-t3", "--waitretry=0", &bad, url];
+            assert_mismatch(&run(sandbox, &args, &env));
+        });
+        let sent = server.requests();
+        let expected = if script == "broken restart" { 3 } else { 2 };
+        assert_eq!(sent.len(), expected, "{script}: {url}");
+        assert_eq!(sent[0].range(), Some((20_000, None)));
+        assert_eq!(sent[1].range(), Some((30_000, None)));
+    }
+
+    // Without earlier progress nothing may remain either, not even an intact first attempt.
+    let server = GatedHttpServer::start(|req| {
+        let reply = GatedReply::new(200, payload()).with_header("ETag", ETAG);
+        match req.index {
+            0 => reply.with_cut_after(10_000),
+            _ => reply,
+        }
+    });
+    let sandbox = Sandbox::new("sha256-retry-fresh");
+    let bad = digest_arg(b"other");
+    let args = ["-c", "-t2", "--waitretry=0", &bad, &server.url("/f")];
+    assert_mismatch(&run(&sandbox, &args, &[]));
+    assert!(sandbox.list_work_files().is_empty());
+
+    let files = [("/file.bin".to_string(), payload())];
+    let config = FtpServerConfig::new(files).with_truncate_schedule([Some(10_000), None]);
+    let server = FtpTestServer::start(config);
+    let url = server.ftp_url("/file.bin");
+    with_earlier_progress(&url, |sandbox| {
+        let args = ["-c", "-t2", "--waitretry=0", &bad, &url];
+        assert_mismatch(&run(sandbox, &args, &[]));
+    });
+    assert_eq!(server.record().rest_offsets, [20_000, 30_000]);
+}
+
+#[test]
+fn complete_ftp_target_is_checked_before_anything_changes() {
+    let data = payload();
+    let files = [("/file.bin".to_string(), data.clone())];
+    let listing = format!(
+        "-r--r--r-- 1 ftp ftp {} Jan 01 2024 file.bin\r\n",
+        data.len()
+    );
+    let config = FtpServerConfig::new(files).with_listing("/", listing);
+    let server = FtpTestServer::start(config);
+    let url = server.ftp_url("/file.bin");
+    let sandbox = Sandbox::new("sha256-ftp-complete");
+    let target = sandbox.work_dir().join("file.bin");
+    fs::write(&target, &data).unwrap();
+    // Progress of another URL is not used here and only goes away with a verified file.
+    write_sidecar(sandbox.work_dir(), "file.bin", "ftp://other/x", b"abc", 9);
+    let files = sandbox.list_work_files();
+    let is_readonly = || fs::metadata(&target).unwrap().permissions().readonly();
+
+    let run_with = |digest: &str| {
+        let args = ["-c", "--preserve-permissions", digest, &url];
+        run(&sandbox, &args, &[])
+    };
+    let bad = run_with(&digest_arg(b"other"));
+    assert_mismatch(&bad);
+    assert!(!bad.sanitized_stderr.contains("already fully retrieved"));
+    assert_eq!(bad.sanitized_stderr.matches("SHA-256 mismatch").count(), 1);
+    assert_eq!(sandbox.list_work_files(), files);
+    assert!(!is_readonly());
+
+    let good = run_with(&digest_arg(&data));
+    assert_eq!(good.exit_code, Some(0), "stderr: {}", good.sanitized_stderr);
+    assert_eq!(good.work_files, ["file.bin"]);
+    assert!(is_readonly());
+    assert!(server.record().retr_targets.is_empty());
+
+    let mut permissions = fs::metadata(&target).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    fs::set_permissions(&target, permissions).unwrap();
+}
+
+#[tokio::test]
+async fn verified_complete_ftp_target_is_reported_as_skipped() {
+    use rwget::checksum::{ExpectedSha256, Sha256Digest};
+    use rwget::config::Options;
+    use rwget::download::{download_url_with_session, DownloadControls, SessionState};
+    use rwget::transport::{TransportClient, TransportConfig};
+
+    let files = [("/file.bin".to_string(), b"abc".to_vec())];
+    let server = FtpTestServer::start(FtpServerConfig::new(files));
+    let sandbox = Sandbox::new("sha256-ftp-outcome");
+    let dir = sandbox.work_dir();
+    fs::write(dir.join("file.bin"), b"abc").unwrap();
+    let options = Options {
+        continue_download: true,
+        expected_sha256: Some(ExpectedSha256 {
+            url_number: 1,
+            digest: Sha256Digest::parse("--sha256", ABC).unwrap(),
+        }),
+        hsts: false,
+        use_proxy: false,
+        ..Options::default()
+    };
+    let mut stderr = Vec::new();
+    let mut session = SessionState::from_options(&options, dir, SystemTime::now(), &mut stderr);
+    let outcome = download_url_with_session(
+        &TransportClient::new(TransportConfig::default()),
+        &options,
+        server.ftp_url("/file.bin").parse().unwrap(),
+        dir,
+        &DownloadControls::system(),
+        &mut session,
+        &mut Vec::new(),
+        &mut stderr,
+    )
+    .await
+    .unwrap();
+    assert!(outcome.skipped_existing);
+    assert_eq!(outcome.bytes_written, 0);
+    assert!(server.record().retr_targets.is_empty());
+}
+
 #[test]
 fn already_complete_partial_file_is_checked_before_commit() {
     let server = payload_server();

@@ -716,6 +716,8 @@ pub(crate) struct ResumeCheckpoint {
     pub(crate) part_path: PathBuf,
     pub(crate) state_path: PathBuf,
     pub(crate) state: ResumeState,
+    /// Leave an existing `<target>.rwget.part` alone instead of replacing it.
+    pub(crate) keep_existing: bool,
     next_due: Instant,
 }
 
@@ -737,8 +739,16 @@ impl ResumeCheckpoint {
                 expected_total,
                 validator,
             },
+            keep_existing: false,
             next_due: Instant::now() + FIRST_CHECKPOINT_DELAY,
         }
+    }
+
+    /// With `--sha256`, a file that is still unverified must not replace the progress of an
+    /// earlier run: a mismatch could not bring that back.
+    pub(crate) fn keeping_existing(mut self, keep: bool) -> Self {
+        self.keep_existing = keep;
+        self
     }
 
     /// Counts `written` more bytes and returns `true` when a checkpoint is due.

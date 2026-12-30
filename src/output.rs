@@ -1072,18 +1072,20 @@ pub(crate) fn private_file_options() -> OpenOptions {
 }
 
 /// Publish a staged prefix with its lock already held. Keep any previous
-/// file locked until the new one has taken its place.
+/// file locked until the new one has taken its place, or untouched with `keep_existing`.
 fn publish_part(
     file: &File,
     temp: &Path,
     part: &Path,
     state_path: &Path,
     state: &ResumeState,
+    keep_existing: bool,
 ) -> io::Result<bool> {
     if temp == part {
         return Ok(true);
     }
     let previous = match lock_existing_part(part) {
+        Ok(Some(_)) if keep_existing => return Ok(false),
         Ok(Some(old)) => old,
         Ok(None) => {
             // Reserve the name exclusively even on filesystems without hard links.
@@ -1287,7 +1289,8 @@ impl StagedFile {
                 &self.temp_path,
                 &checkpoint.part_path,
                 &checkpoint.state_path,
-                &checkpoint.state
+                &checkpoint.state,
+                checkpoint.keep_existing,
             ),
             Ok(true)
         ) {
@@ -1301,7 +1304,7 @@ impl StagedFile {
         checkpoint.reschedule();
     }
 
-    /// Final failure save follows the same replacement rules as periodic checkpoints.
+    /// Final failure save. Replaces an earlier part unless that holds more of the same version.
     pub(crate) fn persist_resume(
         mut self,
         part: &Path,
@@ -1311,7 +1314,7 @@ impl StagedFile {
         self.flush_with_mtime(None)?;
         let file = self.file.as_ref().expect("open staged file");
         let saved =
-            publish_part(file, &self.temp_path, part, state_path, state).map_err(|err| {
+            publish_part(file, &self.temp_path, part, state_path, state, false).map_err(|err| {
                 RwgetError::new(
                     WgetExitCode::FileIoError,
                     format!(
@@ -1761,6 +1764,70 @@ impl Drop for PartFile {
     }
 }
 
+/// `-c` progress of an earlier run as this command found it.
+///
+/// Several attempts may append to it before `--sha256` rejects the finished file, so undoing
+/// only the last attempt would keep bytes that were never verified.
+pub(crate) struct EarlierProgress {
+    part_path: PathBuf,
+    state_path: PathBuf,
+    state: ResumeState,
+    /// Longest length this command saved; a longer part belongs to another process.
+    reached: u64,
+}
+
+impl EarlierProgress {
+    pub(crate) fn new(part_path: &Path, state_path: &Path, state: ResumeState) -> Self {
+        Self {
+            part_path: part_path.to_path_buf(),
+            state_path: state_path.to_path_buf(),
+            reached: state.bytes_written,
+            state,
+        }
+    }
+
+    /// Notes that a failed attempt left `bytes_written` bytes in the part.
+    pub(crate) fn note_length(&mut self, bytes_written: u64) {
+        self.reached = self.reached.max(bytes_written);
+    }
+
+    /// Removes everything this command appended. The part must not be open any more.
+    pub(crate) fn restore(&self) -> Result<(), RwgetError> {
+        if self.reached == self.state.bytes_written {
+            return Ok(());
+        }
+        let file = match lock_existing_part(&self.part_path) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Ok(()),
+            // Another process continues from here and is responsible for the file now.
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(err) => {
+                return Err(RwgetError::new(
+                    WgetExitCode::FileIoError,
+                    format!(
+                        "rwget: Cannot restore partial file '{}': {err}",
+                        self.part_path.display()
+                    ),
+                ));
+            }
+        };
+        let is_ours = load_resume_state(&self.state_path).is_some_and(|saved| {
+            saved.prefer_over(&self.state) && saved.bytes_written <= self.reached
+        }) && file
+            .metadata()
+            .is_ok_and(|meta| meta.len() >= self.state.bytes_written && meta.len() <= self.reached);
+        if !is_ours {
+            return Ok(());
+        }
+        let part = PartFile {
+            file: Some(file),
+            part_path: self.part_path.clone(),
+            checkpoint: None,
+        };
+        part.restore(&self.state_path, &self.state)
+    }
+}
+
 /// Formats `path` relative to `cwd` when possible for concise, host-path-free diagnostics.
 pub fn display_path_relative(path: &Path, cwd: &Path) -> String {
     if !cwd.as_os_str().is_empty() {
@@ -1962,9 +2029,10 @@ mod tests {
 
     use super::{
         derive_safe_filename, is_windows_reserved_device_name, sanitize_windows_filename,
-        verify_child_path_inside_dir, StagedFile, DEFAULT_INDEX_FILENAME,
+        verify_child_path_inside_dir, EarlierProgress, StagedFile, DEFAULT_INDEX_FILENAME,
     };
     use crate::error::WgetExitCode;
+    use crate::resume::{load_resume_state, save_resume_state_atomic, ResumeState};
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1988,6 +2056,28 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn restore_leaves_bytes_appended_beyond_our_last_checkpoint() {
+        let dir = TempDir::new("restore");
+        let part = dir.path.join("file.rwget.part");
+        let state = dir.path.join("file.rwget.state");
+        let mut saved = ResumeState {
+            url: "https://example.org/file".to_string(),
+            bytes_written: 3,
+            expected_total: Some(9),
+            validator: Default::default(),
+        };
+        let mut earlier = EarlierProgress::new(&part, &state, saved.clone());
+        saved.bytes_written = 6;
+        earlier.note_length(saved.bytes_written);
+        save_resume_state_atomic(&state, &saved).unwrap();
+        fs::write(&part, b"abcdefg").unwrap();
+
+        earlier.restore().unwrap();
+        assert_eq!(fs::read(part).unwrap(), b"abcdefg");
+        assert_eq!(load_resume_state(&state), Some(saved));
     }
 
     #[test]

@@ -21,6 +21,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use http::HeaderValue;
+
 use crate::checksum::{self, ExpectedSha256, Sha256Digest};
 use crate::cli::{
     format_redacted_cli_args, is_sensitive_directive_name, normalize_directive_name, parse_args,
@@ -1351,17 +1353,40 @@ pub fn resolve_home_dir(env: &EnvSnapshot, exe_dir: &Path) -> Option<PathBuf> {
 }
 
 impl Options {
+    /// The `--header` value that is sent for `name`: the last one given, unless it was removed.
+    pub(crate) fn user_header(&self, name: &str) -> Option<&HeaderValue> {
+        let last = self
+            .user_headers
+            .iter()
+            .rfind(|header| header.name() == name)?;
+        match last {
+            UserHeader::Set { value, .. } => Some(value),
+            UserHeader::Remove { .. } => None,
+        }
+    }
+
+    /// Whether requests carry a body. Even `--method=GET` may have one.
+    pub(crate) fn has_request_body(&self) -> bool {
+        self.post_data.is_some()
+            || self.post_file.is_some()
+            || self.body_data.is_some()
+            || self.body_file.is_some()
+    }
+
     /// Names the first option that only HTTP/1.1 can honor.
     fn http1_only_option(&self) -> Option<&'static str> {
-        let hop_by_hop = self.user_headers.iter().any(|header| match header {
-            UserHeader::Set { name, value } => match name.as_str() {
-                "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding"
-                | "upgrade" => true,
-                "te" => !value.as_bytes().eq_ignore_ascii_case(b"trailers"),
-                _ => false,
-            },
-            UserHeader::Remove { .. } => false,
-        });
+        let hop_by_hop = [
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "transfer-encoding",
+            "upgrade",
+        ]
+        .iter()
+        .any(|name| self.user_header(name).is_some())
+            || self
+                .user_header("te")
+                .is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(b"trailers"));
         [
             (hop_by_hop, "a connection-specific header"),
             (!self.http_keep_alive, "--no-http-keep-alive"),
@@ -1377,9 +1402,10 @@ impl Options {
         }
         let (version, conflict) = match self.http_version {
             HttpVersionPolicy::Http3 => {
-                let has_body = self.post_data.is_some() || self.post_file.is_some();
                 let method = self.method.as_deref().unwrap_or("GET");
-                let quic_conflict = if has_body || !matches!(method, "GET" | "HEAD") {
+                let quic_conflict = if self.has_request_body() {
+                    Some("a request body")
+                } else if !matches!(method, "GET" | "HEAD") {
                     Some("a method other than GET and HEAD")
                 } else if self.secure_protocol == SecureProtocol::Tls12 {
                     Some("--secure-protocol=TLSv1_2")
@@ -3277,13 +3303,15 @@ fn load_config_file(
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
     use super::{
-        parse_config_line, parse_no_proxy_list, resolve_home_dir, ConfigLineError, ConfigOverride,
-        EnvSnapshot, Options,
+        parse_config_line, parse_no_proxy_list, resolve, resolve_home_dir, ConfigLineError,
+        ConfigOverride, EnvSnapshot, Options, RunContext,
     };
     use crate::cli::SecretString;
+    use crate::error::WgetExitCode;
 
     #[test]
     fn env_snapshot_handles_windows_case_insensitivity_and_deterministic_precedence() {
@@ -3518,6 +3546,43 @@ mod tests {
             "Options Debug leaked secret: {rendered}"
         );
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn header_conflicts_consider_only_the_headers_that_are_sent() {
+        let file = std::env::temp_dir().join(format!("rwget-headers-{}", std::process::id()));
+        let resolves = |header: &str, args: &[&str]| {
+            std::fs::write(&file, format!("header = {header}\n")).unwrap();
+            let mut all = vec![format!("--config={}", file.display())];
+            all.extend(args.iter().map(ToString::to_string));
+            all.push("https://127.0.0.1/".to_string());
+            let args = all.into_iter().map(OsString::from).collect();
+            let ctx = RunContext::new(args, EnvSnapshot::new(), PathBuf::new(), PathBuf::new());
+            match resolve(&ctx) {
+                Ok(_) => true,
+                Err(err) => {
+                    assert_eq!(err.exit_code(), WgetExitCode::ParseError);
+                    false
+                }
+            }
+        };
+        let sum = format!("--sha256={}", "0".repeat(64));
+        for (header, option, undo) in [
+            (
+                "Connection: close",
+                "--http-version=2",
+                "--header=Connection:",
+            ),
+            ("Connection: close", "--http-version=3", "--header="),
+            ("TE: gzip", "--http-version=2", "--header=te: Trailers"),
+            ("Range: bytes=0-1", sum.as_str(), "--header=range:"),
+        ] {
+            assert!(!resolves(header, &[option]), "{header}");
+            assert!(resolves(header, &[option, undo]), "{header} {undo}");
+            let again = format!("--header={header}");
+            assert!(!resolves(header, &[option, undo, &again]), "{header}");
+        }
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

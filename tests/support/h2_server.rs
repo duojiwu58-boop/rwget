@@ -71,7 +71,11 @@ pub fn from_http_request<B>(request: &http::Request<B>, peer: SocketAddr) -> Gat
     GatedRequest {
         index: 0,
         method: request.method().to_string(),
-        target: request.uri().path().to_string(),
+        target: request
+            .uri()
+            .path_and_query()
+            .map_or(request.uri().path(), |target| target.as_str())
+            .to_string(),
         peer,
         headers: headers
             .map(|(name, value)| {

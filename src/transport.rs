@@ -770,7 +770,10 @@ impl TransportClient {
             )
         };
         if request.route != ProxyRoute::Direct {
-            return Err(unavailable("cannot be used through a proxy"));
+            return Err(unavailable(
+                "cannot be used through a proxy; use --http-version=2 to keep the proxy, \
+                 or --no-proxy to connect directly",
+            ));
         }
         #[cfg(not(feature = "http3"))]
         return Err(unavailable("is not included in this build"));

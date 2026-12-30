@@ -428,22 +428,30 @@ fn incompatible_options_keep_one_connection_and_say_why() {
     let served = Arc::clone(&body);
     let server = GatedHttpServer::start(move |req| GatedReply::ranged(req, &served, ETAG));
     let url = server.url("/big.bin");
-    for option in [
-        "-c",
-        "-N",
-        "--start-pos=1",
-        "--compression=gzip",
-        "--header=Accept-Encoding: br",
-        "--ignore-length",
-        "--save-headers",
-        "--content-on-error",
-        "--warc-file=archive",
+    for options in [
+        &["-c"][..],
+        &["-N"],
+        &["--start-pos=1"],
+        &["--compression=gzip"],
+        &["--header=Accept-Encoding: br"],
+        &["--ignore-length"],
+        &["--save-headers"],
+        &["--content-on-error"],
+        &["--warc-file=archive"],
+        &["-O", "-"],
+        &["-O", "all", &url],
+        &["--spider"],
+        &["--post-data=x"],
+        &["--method=GET", "--body-data=x"],
     ] {
         let sandbox = Sandbox::new("segments-options");
-        let result = run(&sandbox, &["--segments=4", option, &url]);
+        let mut args = vec!["--segments=4"];
+        args.extend(options);
+        args.push(&url);
+        let result = run(&sandbox, &args);
         assert_ok(&result);
         let notices = result.sanitized_stderr.matches("--segments ignored");
-        assert_eq!(notices.count(), 1, "{option}");
+        assert_eq!(notices.count(), 1, "{options:?}");
     }
     assert!(server.requests().iter().all(|req| !is_probe(req)));
 

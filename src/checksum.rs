@@ -8,7 +8,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use crate::cli::{OutputDocument, UserHeader};
+use crate::cli::OutputDocument;
 use crate::config::Options;
 use crate::error::{ErrorDetail, RwgetError, WgetExitCode};
 use crate::ftp_ls::has_glob_wildcard;
@@ -76,10 +76,6 @@ fn conflict(message: impl fmt::Display) -> RwgetError {
 
 /// Rejects options under which no complete downloaded file exists to be checked.
 pub(crate) fn check_options(options: &Options) -> Result<(), RwgetError> {
-    let sends_range = options
-        .user_headers
-        .iter()
-        .any(|h| matches!(h, UserHeader::Set { name, .. } if name == http::header::RANGE));
     let is_head = options
         .method
         .as_deref()
@@ -101,7 +97,7 @@ pub(crate) fn check_options(options: &Options) -> Result<(), RwgetError> {
         (options.save_headers, "--save-headers"),
         (options.content_on_error, "--content-on-error"),
         (options.start_pos > 0, "--start-pos"),
-        (sends_range, "a Range header"),
+        (options.user_header("range").is_some(), "a Range header"),
     ];
     match conflicts.into_iter().find(|(applies, _)| *applies) {
         Some((_, name)) => Err(conflict(format_args!("cannot be combined with {name}"))),

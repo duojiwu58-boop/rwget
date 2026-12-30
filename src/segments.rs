@@ -8,6 +8,7 @@
 //! Every range must come from the version named by one strong `ETag`. Any contradiction fails the
 //! file instead of combining bytes of different versions.
 
+use std::ffi::OsString;
 use std::fmt::Display;
 use std::io::Write;
 use std::path::Path;
@@ -25,7 +26,7 @@ use tokio::sync::mpsc;
 use url::Url;
 
 use crate::auth::{self, OriginCredentials};
-use crate::cli::{CompressionMode, UserHeader};
+use crate::cli::{CompressionMode, OutputDocument};
 use crate::config::{Options, Verbosity};
 use crate::download::{
     commit_staged_for_plan, emit_progress_summary, extract_content_type, log_saved,
@@ -38,6 +39,7 @@ use crate::proxy;
 use crate::resume::{validate_partial_response, ContentRange, ResourceValidator};
 use crate::retry::{cancelled_error, RetryPolicy};
 use crate::transport::{TransportClient, TransportRequest, TransportResponse};
+use crate::url_policy::normalize_target_url;
 
 /// Smaller files are not worth the extra connections.
 const MIN_FILE_SIZE: u64 = 8 * 1024 * 1024;
@@ -74,12 +76,17 @@ impl SegmentMode {
     }
 }
 
-/// Explains once per batch why `--segments` has no effect with these options.
-pub(crate) fn explain_single_stream<W: Write>(options: &Options, log: &mut W) {
+/// Explains once per batch why `--segments` has no effect with these options and URLs.
+pub(crate) fn explain_single_stream<W: Write>(
+    options: &Options,
+    raw_urls: &[OsString],
+    log: &mut W,
+) {
     if options.segments < 2 || options.verbosity == Verbosity::Quiet {
         return;
     }
-    if let Some(reason) = single_stream_reason(options) {
+    let reason = single_stream_reason(options).or_else(|| single_stream_batch(options, raw_urls));
+    if let Some(reason) = reason {
         let _ = writeln!(
             log,
             "rwget: --segments ignored, using one connection per file: {reason}."
@@ -87,22 +94,41 @@ pub(crate) fn explain_single_stream<W: Write>(options: &Options, log: &mut W) {
     }
 }
 
+fn single_stream_batch(options: &Options, raw_urls: &[OsString]) -> Option<&'static str> {
+    if raw_urls.len() > 1 && options.output_document.is_some() {
+        return Some("all URLs share the -O output");
+    }
+    // Invalid URLs report their own error.
+    let mut urls = raw_urls
+        .iter()
+        .filter_map(|raw| normalize_target_url(raw, options.iri).ok())
+        .peekable();
+    (urls.peek().is_some() && urls.all(|url| matches!(url.scheme(), "ftp" | "ftps")))
+        .then_some("FTP files use a single stream")
+}
+
 fn single_stream_reason(options: &Options) -> Option<&'static str> {
-    let sets = |wanted: http::HeaderName, unless: &str| {
-        options.user_headers.iter().any(|header| {
-            matches!(header, UserHeader::Set { name, value }
-                if *name == wanted && value.as_bytes() != unless.as_bytes())
-        })
-    };
+    let is_get = options.method.as_deref().unwrap_or("GET") == "GET" && !options.has_request_body();
+    let wants_encoding = options
+        .user_header("accept-encoding")
+        .is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"));
     [
+        (
+            options.spider || !is_get,
+            "only GET downloads without a request body can be split",
+        ),
+        (
+            options.output_document == Some(OutputDocument::Stdout),
+            "the output is not a file",
+        ),
         (options.continue_download, "-c resumes a single stream"),
         (options.timestamping, "-N is enabled"),
         (
-            options.start_pos > 0 || sets(RANGE, ""),
+            options.start_pos > 0 || options.user_header("range").is_some(),
             "a byte range was requested",
         ),
         (
-            options.compression != CompressionMode::None || sets(ACCEPT_ENCODING, "identity"),
+            options.compression != CompressionMode::None || wants_encoding,
             "compressed transfer was requested",
         ),
         (options.ignore_length, "--ignore-length is enabled"),
@@ -593,7 +619,52 @@ fn write_error(err: &impl Display) -> RwgetError {
 
 #[cfg(test)]
 mod tests {
-    use super::split_ranges;
+    use super::*;
+    use crate::cli::parse_user_header;
+
+    fn notice(options: Options, urls: &[&str]) -> String {
+        let urls: Vec<OsString> = urls.iter().map(OsString::from).collect();
+        let options = Options {
+            segments: 4,
+            ..options
+        };
+        let mut log = Vec::new();
+        explain_single_stream(&options, &urls, &mut log);
+        String::from_utf8(log).unwrap()
+    }
+
+    #[test]
+    fn only_batches_without_any_http_file_are_explained() {
+        let ftp = "ftp://h/a";
+        assert!(notice(Options::default(), &[ftp, "ftps://h/b"]).contains("FTP files"));
+        assert_eq!(notice(Options::default(), &[ftp, "http://h/b"]), "");
+        assert_eq!(notice(Options::default(), &["http://[::1/bad"]), "");
+    }
+
+    #[test]
+    fn only_headers_that_are_really_sent_prevent_segments() {
+        for (headers, applies) in [
+            (&["Accept-Encoding: Identity"][..], true),
+            (&["Accept-Encoding: br", "accept-encoding: identity"], true),
+            (&["Accept-Encoding: identity", "Accept-Encoding: br"], false),
+            (&["Range: bytes=0-1"], false),
+            (&["Range: bytes=0-1", "Range:"], true),
+        ] {
+            let user_headers = headers
+                .iter()
+                .filter_map(|raw| parse_user_header("--header", raw).unwrap())
+                .collect();
+            let options = Options {
+                user_headers,
+                ..Options::default()
+            };
+            assert_eq!(
+                notice(options, &["http://h/a"]).is_empty(),
+                applies,
+                "{headers:?}"
+            );
+        }
+    }
 
     #[test]
     fn ranges_are_contiguous_and_respect_both_limits() {

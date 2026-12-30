@@ -26,6 +26,16 @@ impl Http3Server {
         config: rustls::ServerConfig,
         handler: impl Fn(&GatedRequest) -> GatedReply + Send + Sync + 'static,
     ) -> Self {
+        Self::start_with(config, false, handler)
+    }
+
+    /// With `one_request_each`, every connection announces with `GOAWAY` that its first request
+    /// is its last, but stays open at the QUIC level.
+    pub fn start_with(
+        config: rustls::ServerConfig,
+        one_request_each: bool,
+        handler: impl Fn(&GatedRequest) -> GatedReply + Send + Sync + 'static,
+    ) -> Self {
         let config = QuicServerConfig::try_from(config).unwrap();
         let endpoint = quinn::Endpoint::server(
             quinn::ServerConfig::with_crypto(Arc::new(config)),
@@ -50,6 +60,9 @@ impl Http3Server {
                     };
                     while let Ok(Some(resolver)) = http.accept().await {
                         let (seen, handler) = (seen.clone(), handler.clone());
+                        if one_request_each {
+                            let _ = http.shutdown(0).await;
+                        }
                         tokio::spawn(async move {
                             let Ok((request, mut stream)) = resolver.resolve_request().await else {
                                 return;
@@ -68,6 +81,10 @@ impl Http3Server {
                             let _ = stream.finish().await;
                             seen.finish_gated(&reply);
                         });
+                    }
+                    if one_request_each {
+                        // Dropping `http` would close the QUIC connection as well.
+                        std::future::pending::<()>().await;
                     }
                 });
             }

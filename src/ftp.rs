@@ -36,6 +36,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
 use url::Url;
 
+use crate::checksum;
 use crate::cli::{OutputDocument, UserHeader};
 use crate::config::{Options, Verbosity};
 use crate::download::{
@@ -51,7 +52,7 @@ use crate::ftp_ls::{
 use crate::output::{
     display_path_relative, existing_target_metadata, plan_directory_for_url, plan_output,
     prune_empty_dirs_up_to, resolve_output_root, sanitize_windows_filename,
-    verify_child_path_inside_dir, OutputPlan, PartFile, StagedFile,
+    verify_child_path_inside_dir, EarlierProgress, OutputPlan, PartFile, StagedFile,
 };
 use crate::proxy::{self, ProxyEndpoint, ProxyRoute, ProxyScheme};
 use crate::resume::{
@@ -331,7 +332,7 @@ where
         }
     };
 
-    match route {
+    let result = match route {
         ProxyRoute::Direct => {
             Box::pin(download_ftp_direct(
                 client,
@@ -355,7 +356,7 @@ where
             Err(err)
         }
         ProxyRoute::Http(endpoint) => {
-            Box::pin(download_ftp_via_http_proxy(
+            let outcome = Box::pin(download_ftp_via_http_proxy(
                 client,
                 options,
                 initial_url,
@@ -366,7 +367,8 @@ where
                 stdout,
                 stderr,
             ))
-            .await
+            .await?;
+            Ok(FtpOutcome::Standard(outcome))
         }
         ProxyRoute::Socks5 { endpoint, .. } => {
             let err = RwgetError::new(
@@ -377,6 +379,12 @@ where
             );
             log_error(options.verbosity, stderr, &err);
             Err(err)
+        }
+    }?;
+    match result {
+        FtpOutcome::AlreadyChecked(outcome) => Ok(outcome),
+        FtpOutcome::Standard(outcome) => {
+            crate::download::verify_download_outcome(outcome, options, controls, stderr).await
         }
     }
 }
@@ -1145,6 +1153,12 @@ enum FtpTargetMode {
     SingleFile { filename: String },
 }
 
+/// A complete resume target is checked before cleanup, unlike a file skipped by `-nc` or `-N`.
+enum FtpOutcome {
+    Standard(DownloadOutcome),
+    AlreadyChecked(DownloadOutcome),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_ftp_direct<O, E>(
     client: &TransportClient,
@@ -1156,7 +1170,7 @@ async fn download_ftp_direct<O, E>(
     session: &mut SessionState,
     stdout: &mut O,
     stderr: &mut E,
-) -> Result<DownloadOutcome, RwgetError>
+) -> Result<FtpOutcome, RwgetError>
 where
     O: Write,
     E: Write,
@@ -1183,7 +1197,7 @@ where
 
     match mode {
         FtpTargetMode::DirectoryListing => {
-            Box::pin(download_ftp_directory_listing(
+            let outcome = Box::pin(download_ftp_directory_listing(
                 client,
                 options,
                 initial_url,
@@ -1194,10 +1208,11 @@ where
                 stdout,
                 stderr,
             ))
-            .await
+            .await?;
+            Ok(FtpOutcome::Standard(outcome))
         }
         FtpTargetMode::Glob { pattern } => {
-            Box::pin(download_ftp_glob(
+            let outcome = Box::pin(download_ftp_glob(
                 client,
                 options,
                 initial_url,
@@ -1209,7 +1224,8 @@ where
                 stdout,
                 stderr,
             ))
-            .await
+            .await?;
+            Ok(FtpOutcome::Standard(outcome))
         }
         FtpTargetMode::SingleFile { filename } => {
             Box::pin(download_ftp_single_file(
@@ -1324,11 +1340,44 @@ fn init_ftp_partial_state(output_plan: &OutputPlan, initial_url: &Url) -> FtpPar
     }
 }
 
+/// Remembers an earlier run's progress so that a `--sha256` mismatch can restore it.
+fn earlier_ftp_progress(
+    options: &Options,
+    initial_url: &Url,
+    partial: &FtpPartialState,
+) -> Option<EarlierProgress> {
+    match &partial.backing {
+        FtpFileBacking::OnDiskSidecar {
+            part_path,
+            state_path,
+            ..
+        } if options.expected_sha256.is_some() => Some(EarlierProgress::new(
+            part_path,
+            state_path,
+            partial.resume_state(initial_url),
+        )),
+        _ => None,
+    }
+}
+
+fn note_ftp_progress(earlier: &mut Option<EarlierProgress>, partial: &FtpPartialState) {
+    if let (Some(earlier), FtpFileBacking::OnDiskSidecar { .. }) = (earlier, &partial.backing) {
+        earlier.note_length(partial.bytes_written);
+    }
+}
+
 fn finalize_failed_ftp_partial(
     output_plan: &OutputPlan,
     initial_url: &Url,
     partial: FtpPartialState,
+    earlier: Option<EarlierProgress>,
+    err: &RwgetError,
 ) -> Result<(), RwgetError> {
+    if err.detail() == ErrorDetail::ChecksumMismatch {
+        // Nothing this command received may survive, not even from earlier attempts.
+        drop(partial);
+        return earlier.map_or(Ok(()), |earlier| earlier.restore());
+    }
     if let OutputPlan::ResumeFile { target_path, .. } = output_plan {
         if partial.bytes_written > 0 {
             let state = partial.resume_state(initial_url);
@@ -1368,6 +1417,7 @@ impl ActiveFileSink {
     /// Records `-c` progress periodically; no-op for other output plans.
     fn enable_checkpoint(
         &mut self,
+        options: &Options,
         output_plan: &OutputPlan,
         initial_url: &Url,
         bytes_written: u64,
@@ -1383,7 +1433,8 @@ impl ActiveFileSink {
             bytes_written,
             expected_total,
             validator,
-        );
+        )
+        .keeping_existing(options.expected_sha256.is_some());
         match self {
             Self::Staged(staged) => staged.enable_checkpoint(checkpoint),
             Self::Part { file, .. } => file.enable_checkpoint(checkpoint),
@@ -1634,6 +1685,9 @@ fn open_file_sink(
     }
 }
 
+/// Commits a file that already has its full size, after checking it against `--sha256`.
+///
+/// Also returns whether the file is an existing target that was left in place.
 async fn commit_already_complete_partial(
     output_plan: &OutputPlan,
     initial_url: &Url,
@@ -1665,15 +1719,21 @@ async fn commit_already_complete_partial(
             }
         }
         FtpFileBacking::OnDiskExistingTarget { target_path } => {
+            if let Some(expected) = options.expected_sha256 {
+                checksum::verify_saved_file(&target_path, expected, &controls.cancel).await?;
+            }
             remove_sidecar_files(&target_path);
             return Ok((target_path, true));
         }
         FtpFileBacking::None => {
             return match output_plan {
-                // Nothing was verified here, so `--sha256` treats it as a pre-existing file.
                 OutputPlan::ResumeFile { target_path, .. }
                 | OutputPlan::OverwriteFile { target_path, .. } => {
-                    Ok((target_path.clone(), options.expected_sha256.is_some()))
+                    if let Some(expected) = options.expected_sha256 {
+                        checksum::verify_saved_file(target_path, expected, &controls.cancel)
+                            .await?;
+                    }
+                    Ok((target_path.clone(), false))
                 }
                 _ => Err(RwgetError::new(
                     WgetExitCode::FileIoError,
@@ -1720,7 +1780,7 @@ async fn download_ftp_single_file<O, E>(
     mut warc: Option<&mut WarcWriter>,
     stdout: &mut O,
     stderr: &mut E,
-) -> Result<DownloadOutcome, RwgetError>
+) -> Result<FtpOutcome, RwgetError>
 where
     O: Write,
     E: Write,
@@ -1740,7 +1800,7 @@ where
                 "File '{display_name}' already there; not retrieving."
             );
         }
-        return Ok(DownloadOutcome {
+        return Ok(FtpOutcome::Standard(DownloadOutcome {
             initial_url: initial_url.clone(),
             final_url: initial_url,
             redirects_followed: 0,
@@ -1749,11 +1809,12 @@ where
             saved_path: Some(path),
             skipped_existing: true,
             content_type: None,
-        });
+        }));
     }
 
     let policy = RetryPolicy::from_options(options);
     let mut partial = init_ftp_partial_state(&output_plan, &initial_url);
+    let mut earlier = earlier_ftp_progress(options, &initial_url, &partial);
     let mut stdout_bytes_emitted = false;
     let mut attempt: usize = 0;
 
@@ -1793,6 +1854,7 @@ where
         match attempt_res {
             Ok(outcome) => break Ok(outcome),
             Err(err) => {
+                note_ftp_progress(&mut earlier, &partial);
                 if !policy.should_retry(&err, attempt, stdout_bytes_emitted) {
                     break Err(err);
                 }
@@ -1815,7 +1877,7 @@ where
         Ok(outcome) => Ok(outcome),
         Err(err) => {
             if let Err(persist_err) =
-                finalize_failed_ftp_partial(&output_plan, &initial_url, partial)
+                finalize_failed_ftp_partial(&output_plan, &initial_url, partial, earlier, &err)
             {
                 log_error(options.verbosity, stderr, &persist_err);
                 return Err(persist_err);
@@ -1842,7 +1904,7 @@ async fn execute_ftp_single_file_attempt<O, E>(
     warc: Option<&mut WarcWriter>,
     stdout: &mut O,
     stderr: &mut E,
-) -> Result<DownloadOutcome, RwgetError>
+) -> Result<FtpOutcome, RwgetError>
 where
     O: Write,
     E: Write,
@@ -1875,7 +1937,7 @@ where
             if options.verbosity == Verbosity::Verbose {
                 let _ = writeln!(stderr, "Remote file exists.");
             }
-            return Ok(DownloadOutcome {
+            return Ok(FtpOutcome::Standard(DownloadOutcome {
                 initial_url: initial_url.clone(),
                 final_url: initial_url.clone(),
                 redirects_followed: 0,
@@ -1884,7 +1946,7 @@ where
                 saved_path: None,
                 skipped_existing: false,
                 content_type: None,
-            });
+            }));
         }
         return Err(RwgetError::new(
             WgetExitCode::ServerError,
@@ -1995,7 +2057,7 @@ where
                         );
                     }
                     conn.quit_best_effort().await;
-                    return Ok(DownloadOutcome {
+                    return Ok(FtpOutcome::Standard(DownloadOutcome {
                         initial_url: initial_url.clone(),
                         final_url: initial_url.clone(),
                         redirects_followed: 0,
@@ -2004,7 +2066,7 @@ where
                         saved_path: Some(local_path),
                         skipped_existing: true,
                         content_type: None,
-                    });
+                    }));
                 }
 
                 if options.verbosity == Verbosity::Verbose {
@@ -2112,7 +2174,7 @@ where
                     );
                 }
                 conn.quit_best_effort().await;
-                return Ok(DownloadOutcome {
+                return Ok(FtpOutcome::AlreadyChecked(DownloadOutcome {
                     initial_url: initial_url.clone(),
                     final_url: initial_url.clone(),
                     redirects_followed: 0,
@@ -2125,7 +2187,7 @@ where
                     saved_path: Some(saved_path),
                     skipped_existing: was_existing_target,
                     content_type: None,
-                });
+                }));
             }
         }
     }
@@ -2367,7 +2429,7 @@ where
             }
 
             conn.quit_best_effort().await;
-            Ok(DownloadOutcome {
+            Ok(FtpOutcome::Standard(DownloadOutcome {
                 initial_url: initial_url.clone(),
                 final_url: initial_url.clone(),
                 redirects_followed: 0,
@@ -2376,7 +2438,7 @@ where
                 saved_path: None,
                 skipped_existing: false,
                 content_type: None,
-            })
+            }))
         }
         OutputPlan::OverwriteFile { .. }
         | OutputPlan::ResumeFile { .. }
@@ -2393,6 +2455,7 @@ where
             let mut total_local_bytes = local_resume_offset;
             if active_remote_base == 0 {
                 sink.enable_checkpoint(
+                    options,
                     output_plan,
                     initial_url,
                     local_resume_offset,
@@ -2652,7 +2715,7 @@ where
             }
 
             conn.quit_best_effort().await;
-            Ok(DownloadOutcome {
+            Ok(FtpOutcome::Standard(DownloadOutcome {
                 initial_url: initial_url.clone(),
                 final_url: initial_url.clone(),
                 redirects_followed: 0,
@@ -2661,7 +2724,7 @@ where
                 saved_path: Some(saved_path),
                 skipped_existing: false,
                 content_type: None,
-            })
+            }))
         }
         OutputPlan::Discard | OutputPlan::SkipExisting { .. } => {
             unreachable!("handled before data transfer")
@@ -3224,7 +3287,7 @@ where
         ))
         .await
         {
-            Ok(outcome) => {
+            Ok(FtpOutcome::Standard(outcome) | FtpOutcome::AlreadyChecked(outcome)) => {
                 total_written = total_written.saturating_add(outcome.bytes_written);
                 if let Some(saved_path) = outcome.saved_path {
                     if options.delete_after {
@@ -3335,6 +3398,7 @@ where
 
     let policy = RetryPolicy::from_options(options);
     let mut partial = init_ftp_partial_state(&output_plan, &initial_url);
+    let mut earlier = earlier_ftp_progress(options, &initial_url, &partial);
     let mut stdout_bytes_emitted = false;
     let mut use_head = options.spider;
     let mut attempt: usize = 0;
@@ -3365,6 +3429,7 @@ where
         match attempt_res {
             Ok(outcome) => break Ok(outcome),
             Err(err) => {
+                note_ftp_progress(&mut earlier, &partial);
                 if !policy.should_retry(&err, attempt, stdout_bytes_emitted) {
                     break Err(err);
                 }
@@ -3380,7 +3445,7 @@ where
         Ok(outcome) => Ok(outcome),
         Err(err) => {
             if let Err(persist_err) =
-                finalize_failed_ftp_partial(&output_plan, &initial_url, partial)
+                finalize_failed_ftp_partial(&output_plan, &initial_url, partial, earlier, &err)
             {
                 log_error(options.verbosity, stderr, &persist_err);
                 return Err(persist_err);
@@ -4220,6 +4285,7 @@ where
                     }
                     if !options.save_headers && active_remote_base == 0 {
                         sink.enable_checkpoint(
+                            options,
                             output_plan,
                             initial_url,
                             local_resume_offset,
@@ -4571,6 +4637,7 @@ where
                 }
                 if status == StatusCode::OK && !options.save_headers && skip_prefix == 0 {
                     sink.enable_checkpoint(
+                        options,
                         output_plan,
                         initial_url,
                         0,

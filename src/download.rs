@@ -33,8 +33,8 @@ use crate::cookies::CookieJar;
 use crate::error::{ErrorDetail, ExitStatusTracker, RwgetError, WgetExitCode};
 use crate::output::{
     adjust_filename_for_content_type, display_path_relative, parse_content_disposition,
-    plan_output, sanitize_filename_with_options, verify_child_path_inside_dir, OutputPlan,
-    PartFile, StagedFile,
+    plan_output, sanitize_filename_with_options, verify_child_path_inside_dir, EarlierProgress,
+    OutputPlan, PartFile, StagedFile,
 };
 use crate::proxy;
 use crate::resume::{
@@ -897,7 +897,7 @@ where
     }
 }
 
-/// Executes a single-URL HTTP/HTTPS download (or `--spider` probe) using a caller-owned
+/// Executes a single-URL HTTP(S) or FTP(S) download (or `--spider` probe) using a caller-owned
 /// shared [`SessionState`] (for sequential multi-URL batches sharing cookies and HSTS).
 #[allow(clippy::too_many_arguments)]
 pub async fn download_url_with_session<O, E>(
@@ -914,6 +914,21 @@ where
     O: Write,
     E: Write,
 {
+    // FTP can verify an existing target before applying its permissions and removing sidecars.
+    if matches!(initial_url.scheme(), "ftp" | "ftps") {
+        return Box::pin(crate::ftp::download_ftp_url(
+            client,
+            options,
+            initial_url,
+            cwd,
+            controls,
+            session,
+            stdout,
+            stderr,
+        ))
+        .await;
+    }
+
     let outcome = Box::pin(download_url_before_final_check(
         client,
         options,
@@ -925,7 +940,15 @@ where
         stderr,
     ))
     .await?;
+    verify_download_outcome(outcome, options, controls, stderr).await
+}
 
+pub(crate) async fn verify_download_outcome(
+    outcome: DownloadOutcome,
+    options: &Options,
+    controls: &DownloadControls,
+    stderr: &mut impl Write,
+) -> Result<DownloadOutcome, RwgetError> {
     // New files were verified before they were committed. Every other success either kept a
     // local file or saved none, and must not pass `--sha256` unchecked.
     let Some(expected) = options.expected_sha256 else {
@@ -973,21 +996,6 @@ where
     } else {
         cwd
     };
-
-    // Dispatch `ftp://` and `ftps://` directly to the async FTP/FTPS engine.
-    if matches!(initial_url.scheme(), "ftp" | "ftps") {
-        return Box::pin(crate::ftp::download_ftp_url(
-            client,
-            options,
-            initial_url,
-            effective_cwd,
-            controls,
-            session,
-            stdout,
-            stderr,
-        ))
-        .await;
-    }
 
     let effective_options = sanitize_start_pos_continue(options, stderr);
     let options = effective_options.as_ref();
@@ -1059,6 +1067,17 @@ where
             }
         }
     }
+    let mut earlier_progress = match &partial.backing {
+        ActiveFileBacking::OnDiskSidecar {
+            part_path,
+            state_path,
+        } if options.expected_sha256.is_some() => Some(EarlierProgress::new(
+            part_path,
+            state_path,
+            partial.resume_state(&initial_url),
+        )),
+        _ => None,
+    };
     let mut active_headers = build_initial_headers(options);
     let mut current_url = initial_url.clone();
     let mut total_redirects_followed: usize = 0;
@@ -1108,6 +1127,11 @@ where
         match attempt_res {
             Ok(outcome) => break Ok(outcome),
             Err(err) => {
+                if let (Some(earlier), ActiveFileBacking::OnDiskSidecar { .. }) =
+                    (&mut earlier_progress, &partial.backing)
+                {
+                    earlier.note_length(partial.bytes_written);
+                }
                 if segment_mode == SegmentMode::Finished
                     || !policy.should_retry(&err, attempt, stdout_bytes_emitted)
                 {
@@ -1143,7 +1167,14 @@ where
             // Preserve partial progress ONLY when `-c` (`OutputPlan::ResumeFile`) is enabled.
             // Without `-c`, dropping `partial` deletes any `.rwget.tmp.*` file so no partial
             // download ever masquerades as a complete target file.
-            if let Err(persist_err) = finalize_failed_partial(&output_plan, &initial_url, partial) {
+            let kept = if err.detail() == ErrorDetail::ChecksumMismatch {
+                // Nothing this command received may survive, not even from earlier attempts.
+                drop(partial);
+                earlier_progress.map_or(Ok(()), |earlier| earlier.restore())
+            } else {
+                finalize_failed_partial(&output_plan, &initial_url, partial)
+            };
+            if let Err(persist_err) = kept {
                 log_error(options.verbosity, stderr, &persist_err);
                 return Err(persist_err);
             }
@@ -3030,13 +3061,15 @@ async fn handle_full_file_response<E: Write>(
             && !options.save_headers
             && skip_prefix_bytes == 0
         {
-            staged.enable_checkpoint(ResumeCheckpoint::new(
+            let checkpoint = ResumeCheckpoint::new(
                 target_path,
                 initial_url,
                 0,
                 expected_wire_len,
                 fresh_validator.clone(),
-            ));
+            );
+            staged
+                .enable_checkpoint(checkpoint.keeping_existing(options.expected_sha256.is_some()));
         }
     }
 
@@ -3911,13 +3944,15 @@ async fn stream_into_staged_partial<E: Write>(
         partial.resolved_plan.as_ref().unwrap_or(output_plan)
     {
         if partial.remote_base_offset == 0 {
-            staged.enable_checkpoint(ResumeCheckpoint::new(
+            let checkpoint = ResumeCheckpoint::new(
                 target_path,
                 initial_url,
                 partial.bytes_written,
                 partial.expected_total,
                 partial.validator.clone(),
-            ));
+            );
+            staged
+                .enable_checkpoint(checkpoint.keeping_existing(options.expected_sha256.is_some()));
         }
     }
 

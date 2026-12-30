@@ -1001,6 +1001,18 @@ mod tests {
     }
 
     #[test]
+    fn background_arg_filter_keeps_separate_values_of_download_extensions() {
+        for name in ["--jobs", "--segments", "--http-version", "--sha256"] {
+            // The value looks like a flag to drop, so only a known option can protect it.
+            let args = os_args(&["-b", name, "-b", "--background", "http://127.0.0.1/file"]);
+            assert_eq!(
+                filter_background_args(&args, None),
+                os_args(&[name, "-b", "http://127.0.0.1/file", "--no-background"])
+            );
+        }
+    }
+
+    #[test]
     fn background_arg_filter_preserves_option_values_equal_to_background_flags() {
         let filtered = filter_background_args(
             &os_args(&[

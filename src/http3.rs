@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
+use h3::error::{Code, ConnectionError as H3ConnectionError, LocalError, StreamError};
 use h3_quinn::quinn;
 use http::header::{HeaderValue, ACCEPT, HOST};
 use http::{HeaderMap, StatusCode, Uri};
@@ -20,6 +21,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
 
 use crate::cli::SecureProtocol;
+use crate::download::response_has_no_body;
 use crate::error::{ErrorDetail, RwgetError, WgetExitCode};
 use crate::resume::parse_strict_content_length;
 use crate::tls::TlsConfig;
@@ -34,9 +36,11 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 type Requests = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 type RequestStream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 type Origin = (String, u16);
-/// Held while connecting, so overlapping first requests share one handshake.
+/// Locked while connecting, so overlapping first requests share one handshake.
 type ConnectionSlot = Arc<AsyncMutex<Option<Connection>>>;
 
+/// `h3` closes the connection when the last clone of `requests` is dropped, so everything that
+/// still reads from the connection has to keep one.
 #[derive(Clone)]
 struct Connection {
     quic: quinn::Connection,
@@ -74,36 +78,49 @@ impl Http3Client {
             let mut connections = self.connections.lock().expect("lock HTTP/3 connections");
             Arc::clone(connections.entry((host.clone(), port)).or_default())
         };
-        let mut connection = {
-            let mut current = slot.lock().await;
-            match current.as_ref() {
-                Some(open) if open.quic.close_reason().is_none() => open.clone(),
-                _ => {
-                    let config = self.client_config(options.tls)?;
-                    let opened = connect(config, &host, addrs, &options).await?;
-                    current.insert(opened).clone()
+        let (connection, stream, head) = loop {
+            let (mut connection, is_reused) = {
+                let mut current = slot.lock().await;
+                match current.as_ref() {
+                    Some(open) if open.quic.close_reason().is_none() => (open.clone(), true),
+                    _ => {
+                        let config = self.client_config(options.tls)?;
+                        let opened = connect(config, &host, addrs, &options).await?;
+                        (current.insert(opened).clone(), false)
+                    }
+                }
+            };
+            match connection.start_request(http_request.clone()).await {
+                Ok((stream, head)) => break (connection, stream, head),
+                Err(err) => {
+                    // A GOAWAY can race the buffered request. Rejection may only become
+                    // visible when reading the response headers.
+                    let reason = connection.quic.close_reason();
+                    let failure = RequestFailure::from(&err);
+                    if failure.connection_is_unusable(reason.is_some()) {
+                        forget(&slot, &connection).await;
+                    }
+                    let mapped = h3_error(reason, err);
+                    if !is_reused
+                        || mapped.exit_code() != WgetExitCode::NetworkError
+                        || !failure.can_resend(http_request.method())
+                    {
+                        return Err(mapped);
+                    }
                 }
             }
         };
-
-        let quic = connection.quic;
-        let mut stream = connection
-            .requests
-            .send_request(http_request)
-            .await
-            .map_err(|err| h3_error(&quic, err))?;
-        stream.finish().await.map_err(|err| h3_error(&quic, err))?;
-        let (head, ()) = stream
-            .recv_response()
-            .await
-            .map_err(|err| h3_error(&quic, err))?
-            .into_parts();
+        let remaining = if response_has_no_body(http_request.method(), head.status) {
+            None
+        } else {
+            parse_strict_content_length(&head.headers).ok().flatten()
+        };
         Ok(Http3Response {
             status: head.status,
-            remaining: parse_strict_content_length(&head.headers).ok().flatten(),
+            remaining,
             headers: head.headers,
             url,
-            quic,
+            connection,
             stream,
         })
     }
@@ -131,6 +148,78 @@ impl Http3Client {
         let mut config = quinn::ClientConfig::new(Arc::new(quic_tls));
         config.transport_config(Arc::new(transport));
         Ok(cached.insert(config).clone())
+    }
+}
+
+impl Connection {
+    async fn start_request(
+        &mut self,
+        request: http::Request<()>,
+    ) -> Result<(RequestStream, http::response::Parts), StreamError> {
+        let mut stream = self.requests.send_request(request).await?;
+        stream.finish().await?;
+        let head = stream.recv_response().await?.into_parts().0;
+        Ok((stream, head))
+    }
+}
+
+/// A connection can be unusable even when replaying the request would be unsafe.
+#[derive(Debug, Clone, Copy)]
+enum RequestFailure {
+    RemoteClosing,
+    RemoteTerminate(Code),
+    LocalConnection(Option<Code>),
+    Connection,
+    Stream,
+}
+
+impl From<&StreamError> for RequestFailure {
+    fn from(err: &StreamError) -> Self {
+        match err {
+            StreamError::RemoteClosing { .. } => Self::RemoteClosing,
+            StreamError::RemoteTerminate { code, .. } => Self::RemoteTerminate(*code),
+            StreamError::ConnectionError { 0: cause, .. } => match cause {
+                H3ConnectionError::Local { error, .. } => Self::LocalConnection(match error {
+                    LocalError::Application { code, .. } => Some(*code),
+                    _ => None,
+                }),
+                _ => Self::Connection,
+            },
+            _ => Self::Stream,
+        }
+    }
+}
+
+impl RequestFailure {
+    fn connection_is_unusable(self, quic_closed: bool) -> bool {
+        quic_closed
+            || match self {
+                Self::RemoteTerminate(code) => code == Code::H3_REQUEST_REJECTED,
+                Self::Stream => false,
+                _ => true,
+            }
+    }
+
+    fn can_resend(self, method: &http::Method) -> bool {
+        match self {
+            Self::RemoteClosing => true,
+            Self::RemoteTerminate(code) => code == Code::H3_REQUEST_REJECTED,
+            // A lost connection doesn't say whether the server processed the request.
+            Self::Connection | Self::LocalConnection(Some(Code::H3_NO_ERROR)) => method.is_safe(),
+            Self::LocalConnection(_) | Self::Stream => false,
+        }
+    }
+}
+
+/// Takes a failed connection out of the pool unless another request has replaced it already.
+/// Responses still being read from it are not affected.
+async fn forget(slot: &ConnectionSlot, failed: &Connection) {
+    let mut current = slot.lock().await;
+    if current
+        .as_ref()
+        .is_some_and(|open| open.quic.stable_id() == failed.quic.stable_id())
+    {
+        *current = None;
     }
 }
 
@@ -226,7 +315,7 @@ async fn connect_to(
         .map_err(|err| quic_error(&err))?;
     let (mut driver, requests) = h3::client::new(h3_quinn::Connection::new(quic.clone()))
         .await
-        .map_err(|err| h3_error(&quic, err))?;
+        .map_err(|err| h3_error(quic.close_reason(), err))?;
     // Reports nothing itself: requests see the same failure. The runtime drops it on exit, so an
     // idle connection never delays the end of the program.
     tokio::spawn(async move { poll_fn(|cx| driver.poll_close(cx)).await });
@@ -240,7 +329,7 @@ pub(crate) struct Http3Response {
     pub(crate) url: Url,
     /// Declared body bytes still to come.
     remaining: Option<u64>,
-    quic: quinn::Connection,
+    connection: Connection,
     stream: RequestStream,
 }
 
@@ -265,7 +354,7 @@ impl Http3Response {
                     _ => Ok(None),
                 };
             }
-            Err(err) => return Err(h3_error(&self.quic, err)),
+            Err(err) => return Err(h3_error(self.connection.quic.close_reason(), err)),
         };
         if let Some(remaining) = self.remaining.as_mut().filter(|_| !ignore_length) {
             *remaining = remaining.checked_sub(chunk.len() as u64).ok_or_else(|| {
@@ -282,7 +371,7 @@ impl Http3Response {
 /// Maps a QUIC error code that carries a TLS alert, like [`crate::tls`] does for TCP connections.
 fn crypto_error(code: u64, message: &str) -> Option<RwgetError> {
     match code.checked_sub(0x100)? {
-        40 | 42..=48 | 51 | 70 | 113 | 114 | 116 => Some(RwgetError::new(
+        40 | 42..=48 | 51 | 70 | 71 | 112..=114 | 116 => Some(RwgetError::new(
             WgetExitCode::SslVerifyError,
             format!("TLS certificate verification failed: {message}"),
         )),
@@ -327,9 +416,51 @@ fn quic_error(err: &ConnectionError) -> RwgetError {
 
 /// Explains an HTTP/3 failure. When the whole connection is gone its QUIC close reason says more
 /// than the error of one stream.
-fn h3_error(quic: &quinn::Connection, err: impl std::fmt::Display) -> RwgetError {
-    match quic.close_reason() {
+fn h3_error(reason: Option<ConnectionError>, err: impl std::fmt::Display) -> RwgetError {
+    match reason {
         Some(reason) => quic_error(&reason),
         None => transient(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{crypto_error, Code, RequestFailure, WgetExitCode};
+
+    #[test]
+    fn connection_eviction_and_request_replay_are_independent() {
+        use http::Method;
+        use RequestFailure::*;
+
+        let protocol_error = LocalConnection(Some(Code::H3_FRAME_UNEXPECTED));
+        for (failure, evict, resend) in [
+            (RemoteClosing, true, true),
+            (RemoteTerminate(Code::H3_REQUEST_REJECTED), true, true),
+            (RemoteTerminate(Code::H3_REQUEST_CANCELLED), false, false),
+            (Stream, false, false), // HeaderTooBig or malformed headers
+            (protocol_error, true, false),
+            (LocalConnection(Some(Code::H3_NO_ERROR)), true, true),
+            (LocalConnection(None), true, false),
+            (Connection, true, true),
+        ] {
+            assert_eq!(failure.connection_is_unusable(false), evict, "{failure:?}");
+            assert!(failure.connection_is_unusable(true), "{failure:?}");
+            assert_eq!(failure.can_resend(&Method::GET), resend, "{failure:?}");
+        }
+        assert!(!Connection.can_resend(&Method::POST));
+    }
+
+    #[test]
+    fn permanent_tls_alerts_are_not_network_errors() {
+        // insufficient_security, unrecognized_name, handshake_failure
+        for alert in [71, 112, 40] {
+            let err = crypto_error(0x100 + alert, "alert").unwrap();
+            assert_eq!(err.exit_code(), WgetExitCode::SslVerifyError, "{alert}");
+        }
+        let err = crypto_error(0x100 + 120, "alert").unwrap();
+        assert_eq!(err.exit_code(), WgetExitCode::ProtocolError);
+        // internal_error may be temporary, and small codes are no TLS alerts.
+        assert!(crypto_error(0x100 + 80, "alert").is_none());
+        assert!(crypto_error(71, "no alert").is_none());
     }
 }

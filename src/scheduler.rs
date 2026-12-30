@@ -43,9 +43,7 @@ pub(crate) fn can_overlap<W: Write>(
 }
 
 fn sequential_option(options: &Options) -> Option<&'static str> {
-    let is_get = options.method.as_deref().unwrap_or("GET") == "GET"
-        && options.post_data.is_none()
-        && options.post_file.is_none();
+    let is_get = options.method.as_deref().unwrap_or("GET") == "GET" && !options.has_request_body();
     [
         (
             options.recursive || options.page_requisites,
@@ -55,7 +53,10 @@ fn sequential_option(options: &Options) -> Option<&'static str> {
             options.output_document.is_some(),
             "all URLs share the -O output",
         ),
-        (options.spider || !is_get, "only GET downloads can overlap"),
+        (
+            options.spider || !is_get,
+            "only GET downloads without a request body can overlap",
+        ),
         (
             options.convert_links || options.convert_file_only,
             "link conversion is enabled",
@@ -296,6 +297,7 @@ impl<W: Write> Drop for TaskLog<'_, W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::SecretString;
 
     fn overlaps(options: Options, urls: &[&str]) -> bool {
         let urls: Vec<OsString> = urls.iter().map(OsString::from).collect();
@@ -369,6 +371,30 @@ mod tests {
         ] {
             assert!(!overlaps(options, urls));
         }
+    }
+
+    #[test]
+    fn requests_with_a_body_stay_sequential() {
+        let urls = &["http://h/a", "http://h/b"];
+        let get = Options {
+            method: Some("GET".to_string()),
+            ..Options::default()
+        };
+        assert!(overlaps(get.clone(), urls));
+        assert!(!overlaps(
+            Options {
+                body_data: Some(SecretString::new("x")),
+                ..get.clone()
+            },
+            urls
+        ));
+        assert!(!overlaps(
+            Options {
+                body_file: Some(PathBuf::from("body")),
+                ..get
+            },
+            urls
+        ));
     }
 
     #[test]
