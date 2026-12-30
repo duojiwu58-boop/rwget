@@ -813,7 +813,12 @@ fn parse_meta_refresh(content: &str) -> Option<(u64, &str)> {
     let timeout = trimmed[..digits_end].parse::<u64>().ok()?;
     let rest = trimmed[digits_end..].trim_start();
     let after_semi = rest.strip_prefix(';')?.trim_start();
-    if after_semi.len() < 4 || !after_semi[..4].eq_ignore_ascii_case("url=") {
+    // `get` (not indexing): the page controls this text, so byte 4 may fall inside a
+    // multi-byte character.
+    if !after_semi
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("url="))
+    {
         return None;
     }
     let raw_target = after_semi[4..].trim();
@@ -1229,6 +1234,9 @@ fn uri_has_scheme(uri: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
+/// Longest entity body (between `&` and `;`) that is considered for decoding.
+const MAX_ENTITY_NAME_LEN: usize = 12;
+
 fn decode_html_entities(input: &str) -> String {
     if !input.contains('&') {
         return input.to_string();
@@ -1239,8 +1247,10 @@ fn decode_html_entities(input: &str) -> String {
 
     while i < bytes.len() {
         if bytes[i] == b'&' {
-            if let Some(semi_rel) = bytes[i + 1..].iter().position(|&b| b == b';') {
-                if semi_rel > 0 && semi_rel <= 12 {
+            // Bounded lookahead keeps decoding linear on input full of bare `&`.
+            let window_end = bytes.len().min(i + 1 + MAX_ENTITY_NAME_LEN + 1);
+            if let Some(semi_rel) = bytes[i + 1..window_end].iter().position(|&b| b == b';') {
+                if semi_rel > 0 {
                     let entity = &input[i + 1..i + 1 + semi_rel];
                     if let Some(ch) = decode_single_entity(entity) {
                         out.push(ch);
@@ -1288,6 +1298,34 @@ mod tests {
     use url::Url;
 
     use super::{extract_css_links, extract_html_links, HtmlExtractOptions, LinkSpanKind};
+
+    #[test]
+    fn meta_refresh_with_multibyte_text_is_ignored_without_panicking() {
+        let base = Url::parse("http://example.com/").unwrap();
+        for content in ["0;中文", "0;ab中文", "0;url中", "0;中"] {
+            let html = format!(r#"<meta http-equiv="refresh" content="{content}"><a href="ok">"#);
+            let links = extract_html_links(html.as_bytes(), Some(&base), &Default::default()).links;
+            assert_eq!(links.len(), 1, "{content}");
+            assert_eq!(links[0].resolved_url.path(), "/ok");
+        }
+    }
+
+    #[test]
+    fn entity_lookahead_is_bounded_and_keeps_longest_supported_entity() {
+        assert_eq!(super::decode_html_entities("&#0000000065;"), "A"); // 11-byte body
+        assert_eq!(super::decode_html_entities("&#00000000065;"), "A"); // 12-byte body
+        assert_eq!(
+            super::decode_html_entities("&#000000000065;"),
+            "&#000000000065;"
+        );
+        assert_eq!(super::decode_html_entities("&&amp;&"), "&&&");
+
+        // Quadratic decoding needed minutes for this input.
+        let flood = "&".repeat(4_000_000);
+        let started = std::time::Instant::now();
+        assert_eq!(super::decode_html_entities(&flood), flood);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
 
     #[test]
     fn extracts_html_links_tags_base_meta_inline_style_and_comments() {

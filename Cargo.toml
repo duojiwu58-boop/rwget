@@ -35,5 +35,11 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 url = "2"
 x509-parser = "0.18"
 
+[target.'cfg(windows)'.dependencies]
+tokio = { version = "1", features = ["signal"] }
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4"
+
 [dev-dependencies]
 rcgen = "0.14"

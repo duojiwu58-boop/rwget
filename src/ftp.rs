@@ -57,7 +57,7 @@ use crate::proxy::{self, ProxyEndpoint, ProxyRoute, ProxyScheme};
 use crate::resume::{
     inspect_resume_source, parse_strict_content_length, remove_sidecar_files,
     sanitize_url_for_state, save_resume_state_atomic, sidecar_part_path, sidecar_state_path,
-    validate_partial_response, ResourceValidator, ResumeOrigin, ResumeState,
+    validate_partial_response, ResourceValidator, ResumeCheckpoint, ResumeOrigin, ResumeState,
 };
 use crate::retry::{
     cancelled_error, system_time_to_unix_secs, CancellationToken, RateLimiter, RetryPolicy,
@@ -1315,7 +1315,9 @@ fn finalize_failed_ftp_partial(
             let state_path = sidecar_state_path(target_path);
             match partial.backing {
                 FtpFileBacking::InMemoryStaged(staged) => {
-                    staged.persist_to(&part_path)?;
+                    if !staged.persist_to(&part_path)? {
+                        return Ok(());
+                    }
                     let state = ResumeState {
                         url: sanitize_url_for_state(initial_url),
                         bytes_written: partial.bytes_written,
@@ -1353,6 +1355,31 @@ enum ActiveFileSink {
 }
 
 impl ActiveFileSink {
+    /// Records `-c` progress periodically; no-op for other output plans.
+    fn enable_checkpoint(
+        &mut self,
+        output_plan: &OutputPlan,
+        initial_url: &Url,
+        bytes_written: u64,
+        expected_total: Option<u64>,
+        validator: ResourceValidator,
+    ) {
+        let OutputPlan::ResumeFile { target_path, .. } = output_plan else {
+            return;
+        };
+        let checkpoint = ResumeCheckpoint::new(
+            target_path,
+            initial_url,
+            bytes_written,
+            expected_total,
+            validator,
+        );
+        match self {
+            Self::Staged(staged) => staged.enable_checkpoint(checkpoint),
+            Self::Part { file, .. } => file.enable_checkpoint(checkpoint),
+        }
+    }
+
     fn write_all(&mut self, buf: &[u8]) -> Result<(), RwgetError> {
         let res = match self {
             Self::Staged(s) => s.write_all(buf),
@@ -2270,6 +2297,15 @@ where
             let used_rest = local_resume_offset > 0 || active_remote_base > 0;
             let mut sink = open_file_sink(output_plan, partial, local_resume_offset)?;
             let mut total_local_bytes = local_resume_offset;
+            if active_remote_base == 0 {
+                sink.enable_checkpoint(
+                    output_plan,
+                    initial_url,
+                    local_resume_offset,
+                    expected_remote_total,
+                    effective_validator.clone(),
+                );
+            }
 
             loop {
                 let n = match data_stream
@@ -4072,6 +4108,15 @@ where
                         }
                         header_bytes_written = raw_head_bytes.len() as u64;
                     }
+                    if !options.save_headers && active_remote_base == 0 {
+                        sink.enable_checkpoint(
+                            output_plan,
+                            initial_url,
+                            local_resume_offset,
+                            Some(validated.total),
+                            response_validator.clone(),
+                        );
+                    }
                     let mut received_this_resp = 0u64;
                     let mut total_local_bytes = local_resume_offset;
                     let mut warc_tmp = warc_resp_capture.as_mut().map(|c| &mut c.temp);
@@ -4396,6 +4441,15 @@ where
                         });
                     }
                     header_bytes_written = raw_head_bytes.len() as u64;
+                }
+                if status == StatusCode::OK && !options.save_headers && skip_prefix == 0 {
+                    sink.enable_checkpoint(
+                        output_plan,
+                        initial_url,
+                        0,
+                        content_length,
+                        response_validator.clone(),
+                    );
                 }
                 let mut skip_remaining = skip_prefix;
                 let mut output_bytes_written = 0u64;

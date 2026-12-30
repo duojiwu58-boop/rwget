@@ -2,12 +2,12 @@
 
 This file documents all third-party Rust crates locked in `Cargo.lock` for `rwget 0.1.0`, generated directly from `cargo metadata --locked --format-version 1` and partitioned against target `x86_64-pc-windows-gnu`.
 
-- **Total locked third-party crates in `Cargo.lock`**: 191
+- **Total locked third-party crates in `Cargo.lock`**: 194
 - **Active `x86_64-pc-windows-gnu` runtime & build dependencies of `wget.exe`**: 157
 - **Active `x86_64-pc-windows-gnu` dev-only test dependencies** (NOT compiled or linked into `dist\wget.exe` or `dist\wget-socks5h.exe`): 4
-- **Other-target-only locked crates** (present in `Cargo.lock` for Cargo multi-target resolution, e.g., Unix, macOS, WASI, or non-x86_64 Windows `cfg` targets; NOT compiled on `x86_64-pc-windows-gnu`): 30
+- **Other-target-only locked crates** (present in `Cargo.lock` for Cargo multi-target resolution, e.g., Unix, macOS, WASI, or non-x86_64 Windows `cfg` targets; NOT compiled on `x86_64-pc-windows-gnu`): 33
 
-The tables below use Windows as the reference target. The Linux x86_64 and ARM64 GNU targets share the same normal and build dependency set. Linux uses `openssl-probe` for certificate discovery in place of the Windows `schannel` backend. See section 6 for its license. Run `cargo tree --locked --target x86_64-unknown-linux-gnu -e normal,build` or substitute `aarch64-unknown-linux-gnu` to inspect the resolved graph.
+The tables below use Windows as the reference target. The Linux x86_64 and ARM64 GNU targets share the same normal and build dependency set. Linux uses `openssl-probe` for certificate discovery in place of the Windows `schannel` backend, and `signal-hook` (with `signal-hook-registry` and `errno`) for termination signals. See section 6 for their licenses. Run `cargo tree --locked --target x86_64-unknown-linux-gnu -e normal,build` or substitute `aarch64-unknown-linux-gnu` to inspect the resolved graph.
 
 ## 1. Special Data, Cryptography & Platform Notices
 
@@ -28,7 +28,7 @@ The [MIT license](LICENSE) covers the rwget project. Each dependency and data se
 
 | SPDX License Expression | Windows x64 Runtime/Build | Windows x64 Dev-Only | Other-Target Locked | Total |
 | --- | ---: | ---: | ---: | ---: |
-| `MIT OR Apache-2.0` | 82 | 2 | 27 | 111 |
+| `MIT OR Apache-2.0` | 82 | 2 | 30 | 114 |
 | `MIT` | 26 | 1 | 1 | 28 |
 | `Unicode-3.0` | 18 | 0 | 0 | 18 |
 | `Apache-2.0 OR MIT` | 8 | 1 | 0 | 9 |
@@ -223,7 +223,7 @@ These crates are used strictly in automated tests (e.g., `rcgen` ephemeral test 
 | `rcgen` | `0.14.12` | `MIT OR Apache-2.0` | https://github.com/rustls/rcgen | *(see repository)* |
 | `yasna` | `0.6.0` | `MIT OR Apache-2.0` | https://github.com/qnighy/yasna.rs | Masaki Hara |
 
-## 6. Other-Target-Only Locked Crates in `Cargo.lock` (30 crates)
+## 6. Other-Target-Only Locked Crates in `Cargo.lock` (33 crates)
 
 These crates appear in `Cargo.lock` for Cargo cross-platform dependency resolution (e.g., Unix, macOS, WASI, or non-x86_64 Windows `cfg` targets such as `aarch64`) and are **not** compiled on `x86_64-pc-windows-gnu`.
 
@@ -232,6 +232,7 @@ These crates appear in `Cargo.lock` for Cargo cross-platform dependency resoluti
 | `bumpalo` | `3.20.4` | other-target runtime/build | `MIT OR Apache-2.0` | https://github.com/fitzgen/bumpalo | Nick Fitzgerald |
 | `core-foundation` | `0.10.1` | other-target runtime/build | `MIT OR Apache-2.0` | https://github.com/servo/core-foundation-rs | The Servo Project Developers |
 | `core-foundation-sys` | `0.8.7` | other-target runtime/build | `MIT OR Apache-2.0` | https://github.com/servo/core-foundation-rs | The Servo Project Developers |
+| `errno` | `0.3.15` | other-target runtime/build | `MIT OR Apache-2.0` | https://github.com/lambda-fairy/rust-errno | Chris Wong, Dan Gohman |
 | `js-sys` | `0.3.108` | other-target runtime/build | `MIT OR Apache-2.0` | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys | The wasm-bindgen Developers |
 | `openssl-probe` | `0.2.2` | other-target runtime/build | `MIT OR Apache-2.0` | https://github.com/rustls/openssl-probe | Alex Crichton |
 | `r-efi` | `7.2.0` | other-target runtime/build | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` | https://github.com/r-efi/r-efi | *(see repository)* |
@@ -239,6 +240,8 @@ These crates appear in `Cargo.lock` for Cargo cross-platform dependency resoluti
 | `security-framework` | `3.7.0` | other-target runtime/build | `MIT OR Apache-2.0` | https://github.com/kornelski/rust-security-framework | Steven Fackler, Kornel |
 | `security-framework-sys` | `2.17.0` | other-target runtime/build | `MIT OR Apache-2.0` | https://github.com/kornelski/rust-security-framework | Steven Fackler, Kornel |
 | `serde_json` | `1.0.157` | other-target runtime/build | `MIT OR Apache-2.0` | https://github.com/serde-rs/json | *(see repository)* |
+| `signal-hook` | `0.4.7` | other-target runtime/build | `MIT OR Apache-2.0` | https://github.com/vorner/signal-hook | Michal 'vorner' Vaner, Thomas Himmelstoss |
+| `signal-hook-registry` | `1.4.9` | other-target runtime/build | `MIT OR Apache-2.0` | https://github.com/vorner/signal-hook | Michal 'vorner' Vaner, Masaki Hara |
 | `wasi` | `0.11.1+wasi-snapshot-preview1` | other-target runtime/build | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | https://github.com/bytecodealliance/wasi | The Cranelift Project Developers |
 | `wasm-bindgen` | `0.2.131` | other-target runtime/build | `MIT OR Apache-2.0` | https://github.com/wasm-bindgen/wasm-bindgen | The wasm-bindgen Developers |
 | `wasm-bindgen-futures` | `0.4.81` | other-target runtime/build | `MIT OR Apache-2.0` | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/futures | The wasm-bindgen Developers |

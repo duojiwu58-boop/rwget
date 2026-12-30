@@ -28,6 +28,7 @@ use url::Url;
 use crate::cli::{OutputDocument, RestrictFileNames};
 use crate::config::Options;
 use crate::error::{RwgetError, WgetExitCode};
+use crate::resume::{is_part_in_use, try_lock_part, ResumeCheckpoint};
 
 /// Default fallback filename when a URL has an empty path or trailing `/`.
 pub const DEFAULT_INDEX_FILENAME: &str = "index.html";
@@ -1037,6 +1038,7 @@ pub struct StagedFile {
     file: Option<File>,
     temp_path: PathBuf,
     committed: bool,
+    checkpoint: Option<ResumeCheckpoint>,
 }
 
 /// Create sensitive files owner-only on Unix, before writing any data.
@@ -1096,6 +1098,7 @@ impl StagedFile {
                         file: Some(file),
                         temp_path,
                         committed: false,
+                        checkpoint: None,
                     });
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -1177,10 +1180,51 @@ impl StagedFile {
         &self.temp_path
     }
 
+    /// Records `-c` progress on disk from now on: the temp file becomes
+    /// `<target>.rwget.part` at the first checkpoint.
+    pub(crate) fn enable_checkpoint(&mut self, checkpoint: ResumeCheckpoint) {
+        self.checkpoint = Some(checkpoint);
+    }
+
+    /// Best effort: a failed checkpoint never fails the download.
+    fn run_checkpoint(&mut self) {
+        let (Some(checkpoint), Some(file)) = (self.checkpoint.as_mut(), self.file.as_ref()) else {
+            return;
+        };
+        if self.temp_path != checkpoint.part_path {
+            // Keep an older partial file while it holds more data than this transfer.
+            let keeps_older = fs::metadata(&checkpoint.part_path)
+                .is_ok_and(|meta| meta.len() >= checkpoint.bytes_written());
+            if keeps_older || is_part_in_use(&checkpoint.part_path) {
+                checkpoint.reschedule();
+                return;
+            }
+            // The old state describes other bytes; never let it pair with the new file.
+            let _ = fs::remove_file(&checkpoint.state_path);
+            if fs::rename(&self.temp_path, &checkpoint.part_path).is_err() {
+                checkpoint.reschedule();
+                return;
+            }
+            self.temp_path.clone_from(&checkpoint.part_path);
+            try_lock_part(file);
+        }
+        checkpoint.save(file);
+        checkpoint.reschedule();
+    }
+
     /// Flushes, closes the handle, and atomically moves the temporary file to `dest_path`
     /// (used to persist partial `-c` progress into `<target>.rwget.part`).
-    pub fn persist_to(mut self, dest_path: &Path) -> Result<(), RwgetError> {
+    ///
+    /// Does nothing when another process is writing `dest_path`; returns whether it was saved.
+    pub fn persist_to(mut self, dest_path: &Path) -> Result<bool, RwgetError> {
         self.flush_and_close()?;
+        if is_part_in_use(dest_path) {
+            return Ok(false);
+        }
+        if self.temp_path == dest_path {
+            self.committed = true;
+            return Ok(true);
+        }
 
         fs::rename(&self.temp_path, dest_path).map_err(|err| {
             RwgetError::new(
@@ -1193,7 +1237,7 @@ impl StagedFile {
         })?;
 
         self.committed = true;
-        Ok(())
+        Ok(true)
     }
 
     /// Flushes, closes the handle, and atomically replaces `target_path` (used for `-O FILE`).
@@ -1314,6 +1358,8 @@ impl StagedFile {
             if let Some(ts) = mtime {
                 let _ = file.set_modified(ts);
             }
+            // Windows may release a lock late after close, so unlock explicitly.
+            let _ = file.unlock();
             // Explicitly drop the handle before rename/hard_link (mandatory on Windows).
             drop(file);
         }
@@ -1327,7 +1373,15 @@ impl Write for StagedFile {
             .file
             .as_mut()
             .ok_or_else(|| io::Error::other("staged file handle already closed"))?;
-        file.write(buf)
+        let written = file.write(buf)?;
+        if self
+            .checkpoint
+            .as_mut()
+            .is_some_and(|checkpoint| checkpoint.advance(written))
+        {
+            self.run_checkpoint();
+        }
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -1345,6 +1399,11 @@ impl Drop for StagedFile {
         let _ = self.file.take();
         if !self.committed {
             let _ = fs::remove_file(&self.temp_path);
+            if let Some(checkpoint) = &self.checkpoint {
+                if self.temp_path == checkpoint.part_path {
+                    let _ = fs::remove_file(&checkpoint.state_path);
+                }
+            }
         }
     }
 }
@@ -1357,6 +1416,7 @@ impl Drop for StagedFile {
 pub struct PartFile {
     file: Option<File>,
     part_path: PathBuf,
+    checkpoint: Option<ResumeCheckpoint>,
 }
 
 impl PartFile {
@@ -1375,6 +1435,16 @@ impl PartFile {
                     ),
                 )
             })?;
+
+        if !try_lock_part(&file) {
+            return Err(RwgetError::new(
+                WgetExitCode::FileIoError,
+                format!(
+                    "rwget: Partial file '{}' is being written by another process",
+                    part_path.display()
+                ),
+            ));
+        }
 
         let actual_len = file
             .metadata()
@@ -1412,7 +1482,13 @@ impl PartFile {
         Ok(Self {
             file: Some(file),
             part_path: part_path.to_path_buf(),
+            checkpoint: None,
         })
+    }
+
+    /// Updates `<target>.rwget.state` periodically while appending.
+    pub(crate) fn enable_checkpoint(&mut self, checkpoint: ResumeCheckpoint) {
+        self.checkpoint = Some(checkpoint);
     }
 
     /// Flushes and closes the file handle while keeping `<target>.rwget.part` intact on disk.
@@ -1427,6 +1503,11 @@ impl PartFile {
             let _ = file.flush();
             let _ = file.set_len(original_len);
             let _ = file.flush();
+            if let Some(checkpoint) = self.checkpoint.as_mut() {
+                checkpoint.rewind_to(original_len);
+                checkpoint.save(&file);
+            }
+            let _ = file.unlock();
             drop(file);
         }
     }
@@ -1477,6 +1558,7 @@ impl PartFile {
             if let Some(ts) = mtime {
                 let _ = file.set_modified(ts);
             }
+            let _ = file.unlock();
             drop(file);
         }
         Ok(())
@@ -1489,7 +1571,14 @@ impl Write for PartFile {
             .file
             .as_mut()
             .ok_or_else(|| io::Error::other("part file handle already closed"))?;
-        file.write(buf)
+        let written = file.write(buf)?;
+        if let Some(checkpoint) = self.checkpoint.as_mut() {
+            if checkpoint.advance(written) {
+                checkpoint.save(file);
+                checkpoint.reschedule();
+            }
+        }
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {

@@ -108,6 +108,7 @@ M0b 通过隔离临时目录副本（拷贝 `RWGET_REFERENCE` 至临时 `bin\wge
 1. **禁止未完成文件冒充完整文件（Sidecar 暂存设计）**：
    - 未启用 `-c` 时，传输中途断连且耗尽重试会删除同目录 `.rwget.tmp.*`，绝不在 `<target>` 留下截断文件。
    - 启用 `-c` 时，中途断连后刷新并关闭句柄，将已验证的进度保存到 `<target>.rwget.part` 与原子写入的 `<target>.rwget.state`（仅记录脱敏后的 URL、已写字节数、预期总长、强 ETag 与 `Last-Modified`，**绝不持久化任何账密或认证头**），`<target>` 本身在完整提交前不会被创建或破坏。
+   - 首次收到 Ctrl+C（Linux 另含 `SIGTERM`/`SIGHUP`）时保存进度，再以平台的中断状态退出；第二次立即退出。传输约 1 秒后写入首个检查点，此后约每 5 秒更新一次；进程被强制结束后，`.rwget.part` 中超出 `.rwget.state` 记录的尾部会被截掉再续传。另一进程正在写入的 `.rwget.part` 不会被接管（见 `tests/interrupt.rs`）。
 2. **RFC 9110 `If-Range` 与无验证器旧文件风险**：
    - 有强 ETag（`"..."`）时优先发送 `If-Range: "<etag>"`；弱 ETag（`W/"..."`）绝不发送于 `If-Range`，若存在 `Last-Modified` 则退回使用 `Last-Modified`。
    - 若不存在有效 sidecar 但磁盘已有非空 `<target>`（如其他工具或 C 版留下的截断文件），`rwget -c` 兼容 C 版行为发送 `Range: bytes=N-` 且不附带 `If-Range`，并在验证 `206` 头后通过同目录暂存副本续写再原子替换，避免故障时破坏原文件。**已知风险**：当无验证器的旧文件对应的远端资源已发生内容变更、且服务端仍返回长度匹配的 `206` 时，HTTP 协议无法在无验证器前提下感知前 `N` 字节差异；若怀疑源站已更新，请移除旧文件或不使用 `-c` 重新下载。

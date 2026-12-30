@@ -39,7 +39,8 @@ use crate::proxy;
 use crate::resume::{
     inspect_resume_source, parse_strict_content_length, remove_sidecar_files,
     sanitize_url_for_state, save_resume_state_atomic, sidecar_part_path, sidecar_state_path,
-    validate_partial_response, ContentRange, ResourceValidator, ResumeOrigin, ResumeState,
+    validate_partial_response, ContentRange, ResourceValidator, ResumeCheckpoint, ResumeOrigin,
+    ResumeState,
 };
 use crate::retry::{
     cancelled_error, system_time_to_unix_secs, CancellationToken, DownloadClock, RateLimiter,
@@ -1170,7 +1171,9 @@ fn finalize_failed_partial(
                 }
                 let part_path = sidecar_part_path(target_path);
                 let state_path = sidecar_state_path(target_path);
-                staged.persist_to(&part_path)?;
+                if !staged.persist_to(&part_path)? {
+                    return Ok(());
+                }
                 let state = ResumeState {
                     url: sanitize_url_for_state(initial_url),
                     bytes_written,
@@ -2803,6 +2806,22 @@ async fn handle_full_file_response<E: Write>(
         })?;
         header_bytes_written = head.len() as u64;
     }
+    if let OutputPlan::ResumeFile { target_path, .. } = &effective_plan {
+        // Same conditions under which a failed transfer keeps its partial data.
+        if status == StatusCode::OK
+            && !is_decompressing
+            && !options.save_headers
+            && skip_prefix_bytes == 0
+        {
+            staged.enable_checkpoint(ResumeCheckpoint::new(
+                target_path,
+                initial_url,
+                0,
+                expected_wire_len,
+                fresh_validator.clone(),
+            ));
+        }
+    }
 
     let mut rate_limiter = RateLimiter::new(options.limit_rate, controls.clock.now());
     let mut wire_bytes_received: u64 = 0;
@@ -3350,6 +3369,16 @@ async fn handle_partial_content_response<E: Write>(
                 }
             };
 
+            if let OutputPlan::ResumeFile { target_path, .. } = output_plan {
+                part_file.enable_checkpoint(ResumeCheckpoint::new(
+                    target_path,
+                    initial_url,
+                    partial.bytes_written,
+                    partial.expected_total,
+                    partial.validator.clone(),
+                ));
+            }
+
             let stream_res = stream_response_to_sink(
                 response,
                 &mut part_file,
@@ -3642,6 +3671,20 @@ async fn stream_into_staged_partial<E: Write>(
     stderr: &mut E,
 ) -> Result<DownloadOutcome, RwgetError> {
     let mut received_this_resp: u64 = 0;
+
+    if let OutputPlan::ResumeFile { target_path, .. } =
+        partial.resolved_plan.as_ref().unwrap_or(output_plan)
+    {
+        if partial.remote_base_offset == 0 {
+            staged.enable_checkpoint(ResumeCheckpoint::new(
+                target_path,
+                initial_url,
+                partial.bytes_written,
+                partial.expected_total,
+                partial.validator.clone(),
+            ));
+        }
+    }
 
     let stream_res = stream_response_to_sink(
         response,

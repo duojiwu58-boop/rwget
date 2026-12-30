@@ -84,7 +84,7 @@ wget.exe --warc-file=capture --warc-cdx https://example.com/
 | --- | --- |
 | HTTP and HTTPS | Supports redirects, cookies, HSTS, authentication, compression, and TLS using system trust roots by default. |
 | Proxies | HTTP forwarding and CONNECT, SOCKS5 with local DNS, or SOCKS5H with proxy-side DNS. A failed proxy handshake stops the request. |
-| Files and retries | File downloads are staged before replacement. Interrupted `-c` downloads can leave `.rwget.part` and `.rwget.state` files. Keep both to resume. |
+| Files and retries | File downloads are staged before replacement. Interrupted `-c` downloads can leave `.rwget.part` and `.rwget.state` files. Keep both to resume. Ctrl+C saves all received data; a killed process loses at most the last few seconds. |
 | FTP and FTPS | Supports active and passive transfers, directory listings, and timestamp checks. SOCKS proxies are unsupported for FTP and FTPS. |
 | Compatibility | Some options differ from GNU Wget. For example, legacy character encodings are accepted with a warning and no transcoding. See the [detailed notes](docs/compatibility.md). |
 

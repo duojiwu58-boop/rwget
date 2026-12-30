@@ -11,6 +11,7 @@ pub mod error;
 pub mod ftp;
 pub mod ftp_ls;
 pub mod html_css;
+mod interrupt;
 pub mod mirror;
 pub mod netrc;
 pub mod output;
@@ -45,15 +46,34 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Runs `rwget` using the current process's arguments, environment, executable
 /// directory, working directory, and standard output/error streams.
+///
+/// Handles Ctrl+C and termination signals during downloads: partial `-c` progress is saved
+/// first, then the process exits with the platform's interrupted status without returning.
 pub fn run_from_env() -> WgetExitCode {
     let ctx = RunContext::from_current_process();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    run_with_context(&ctx, &mut stdout, &mut stderr)
+    let code = run_inner(&ctx, &mut stdout, &mut stderr, true);
+    let _ = stdout.flush();
+    interrupt::exit_if_interrupted();
+    code
 }
 
 /// Runs `rwget` with an explicit execution context snapshot and output writers.
 pub fn run_with_context<O, E>(ctx: &RunContext, stdout: &mut O, stderr: &mut E) -> WgetExitCode
+where
+    O: Write,
+    E: Write,
+{
+    run_inner(ctx, stdout, stderr, false)
+}
+
+fn run_inner<O, E>(
+    ctx: &RunContext,
+    stdout: &mut O,
+    stderr: &mut E,
+    handle_signals: bool,
+) -> WgetExitCode
 where
     O: Write,
     E: Write,
@@ -174,9 +194,18 @@ where
 
             let client = TransportClient::new(transport_cfg);
             let controls = DownloadControls::system();
-            runtime.block_on(batch::run_batch_with_controls(
+            // Installed only now so Ctrl+C still ends the password prompt immediately.
+            if handle_signals {
+                interrupt::install(controls.cancel.clone());
+            }
+            let code = runtime.block_on(batch::run_batch_with_controls(
                 &client, &options, &all_urls, &ctx.cwd, &controls, stdout, stderr,
-            ))
+            ));
+            if controls.cancel.is_cancelled() {
+                // Do not wait for an unfinished blocking DNS lookup.
+                runtime.shutdown_background();
+            }
+            code
         }
     }
 }

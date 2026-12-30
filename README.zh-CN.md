@@ -87,7 +87,7 @@ wget.exe --warc-file=capture --warc-cdx https://example.com/
 
 ## 使用提示
 
-- **续传**　`-c` 下载中断后，保留同目录的 `.rwget.part` 和 `.rwget.state` 文件，重新执行原命令。服务器明确返回不同的资源验证器时，程序会拒绝拼接。
+- **续传**　`-c` 下载中断后，保留同目录的 `.rwget.part` 和 `.rwget.state` 文件，重新执行原命令。按 Ctrl+C 会保存已收到的全部数据；进程被强制结束时，最多丢失最近几秒的进度。服务器明确返回不同的资源验证器时，程序会拒绝拼接。
 - **代理**　除 SOCKS5 和 SOCKS5H 外，还支持 HTTP 代理。代理握手失败时会停止请求，不会自动改为直连。
 - **FTP 和 FTPS**　支持主动与被动模式、目录列表和时间戳检查。FTP 和 FTPS 不支持 SOCKS 代理。
 - **配置**　可以使用用户目录下的 `.wgetrc` 或程序旁的 `wget.ini`。排查配置问题时，可用 `--no-config --no-proxy` 同时排除配置文件和代理的影响。

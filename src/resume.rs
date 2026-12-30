@@ -13,10 +13,11 @@
 //!   known total length, and `Content-Length` before appending a single byte.
 
 use std::fmt;
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use http::header::{HeaderName, CONTENT_LENGTH, CONTENT_RANGE, ETAG, LAST_MODIFIED};
 use http::{HeaderMap, HeaderValue};
@@ -638,10 +639,95 @@ pub fn load_resume_state(state_path: &Path) -> Option<ResumeState> {
     parse_resume_state(&raw)
 }
 
-/// Best-effort removal of `<target>.rwget.part` and `<target>.rwget.state`.
+/// Best-effort removal of `<target>.rwget.part` and `<target>.rwget.state`, unless another
+/// process is still writing them.
 pub fn remove_sidecar_files(target_path: &Path) {
-    let _ = fs::remove_file(sidecar_part_path(target_path));
+    let part_path = sidecar_part_path(target_path);
+    if is_part_in_use(&part_path) {
+        return;
+    }
+    let _ = fs::remove_file(part_path);
     let _ = fs::remove_file(sidecar_state_path(target_path));
+}
+
+/// Takes the advisory lock marking a `.rwget.part` as being written. Returns `false` only
+/// when another handle holds it; filesystems without locking support count as unlocked.
+pub(crate) fn try_lock_part(file: &File) -> bool {
+    !matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+}
+
+/// Returns `true` when another transfer currently writes `part_path`.
+pub(crate) fn is_part_in_use(part_path: &Path) -> bool {
+    let Ok(file) = fs::OpenOptions::new().write(true).open(part_path) else {
+        return false;
+    };
+    let in_use = !try_lock_part(&file);
+    let _ = file.unlock();
+    in_use
+}
+
+/// Delay before the first on-disk checkpoint, so short downloads never pay for one.
+const FIRST_CHECKPOINT_DELAY: Duration = Duration::from_secs(1);
+/// Minimum pause between checkpoints; bounds what a killed process can lose.
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Periodically records `-c` progress while a file is being written, so a killed process
+/// or a power loss costs at most one interval instead of the whole transfer.
+pub(crate) struct ResumeCheckpoint {
+    pub(crate) part_path: PathBuf,
+    pub(crate) state_path: PathBuf,
+    state: ResumeState,
+    next_due: Instant,
+}
+
+impl ResumeCheckpoint {
+    /// `bytes_written` is the length already in the file when streaming starts.
+    pub(crate) fn new(
+        target_path: &Path,
+        initial_url: &Url,
+        bytes_written: u64,
+        expected_total: Option<u64>,
+        validator: ResourceValidator,
+    ) -> Self {
+        Self {
+            part_path: sidecar_part_path(target_path),
+            state_path: sidecar_state_path(target_path),
+            state: ResumeState {
+                url: sanitize_url_for_state(initial_url),
+                bytes_written,
+                expected_total,
+                validator,
+            },
+            next_due: Instant::now() + FIRST_CHECKPOINT_DELAY,
+        }
+    }
+
+    /// Counts `written` more bytes and returns `true` when a checkpoint is due.
+    pub(crate) fn advance(&mut self, written: usize) -> bool {
+        self.state.bytes_written = self.state.bytes_written.saturating_add(written as u64);
+        Instant::now() >= self.next_due
+    }
+
+    pub(crate) fn bytes_written(&self) -> u64 {
+        self.state.bytes_written
+    }
+
+    /// Resets the recorded length after the file was truncated back to `len`.
+    pub(crate) fn rewind_to(&mut self, len: u64) {
+        self.state.bytes_written = len;
+    }
+
+    /// Schedules the next checkpoint, measured from now so slow disks are not overloaded.
+    pub(crate) fn reschedule(&mut self) {
+        self.next_due = Instant::now() + CHECKPOINT_INTERVAL;
+    }
+
+    /// Syncs `file` before recording its length, so the state never claims unsaved bytes.
+    pub(crate) fn save(&self, file: &File) {
+        if file.sync_data().is_ok() {
+            let _ = save_resume_state_atomic(&self.state_path, &self.state);
+        }
+    }
 }
 
 /// Existing partial data discovered on disk when starting a `-c` download.
@@ -669,7 +755,8 @@ pub enum ResumeOrigin {
 ///
 /// Priority:
 /// 1. `<target>.rwget.part` + valid `<target>.rwget.state` matching sanitized `initial_url`
-///    and exact on-disk byte length (`N > 0`).
+///    and holding at least the recorded bytes (`N > 0`). A longer file comes from a process
+///    killed after its last checkpoint; the unrecorded tail is cut off.
 /// 2. Pre-existing regular `<target>` with length `N > 0` (without `If-Range` validator).
 /// 3. Fresh download from byte 0.
 pub fn inspect_resume_source(target_path: &Path, initial_url: &Url) -> ResumeOrigin {
@@ -678,18 +765,17 @@ pub fn inspect_resume_source(target_path: &Path, initial_url: &Url) -> ResumeOri
     let expected_url = sanitize_url_for_state(initial_url);
 
     if let Some(state) = load_resume_state(&state_path) {
-        if state.url == expected_url && state.bytes_written > 0 {
-            if let Ok(meta) = fs::metadata(&part_path) {
-                if meta.is_file() && meta.len() == state.bytes_written {
-                    return ResumeOrigin::Sidecar {
-                        part_path,
-                        state_path,
-                        bytes_written: state.bytes_written,
-                        validator: state.validator,
-                        expected_total: state.expected_total,
-                    };
-                }
-            }
+        if state.url == expected_url
+            && state.bytes_written > 0
+            && trim_part_to(&part_path, state.bytes_written)
+        {
+            return ResumeOrigin::Sidecar {
+                part_path,
+                state_path,
+                bytes_written: state.bytes_written,
+                validator: state.validator,
+                expected_total: state.expected_total,
+            };
         }
     }
 
@@ -703,6 +789,28 @@ pub fn inspect_resume_source(target_path: &Path, initial_url: &Url) -> ResumeOri
     }
 
     ResumeOrigin::Fresh
+}
+
+/// Cuts `part_path` down to `len` bytes. Returns `false` when the file is missing, shorter,
+/// or being written by another process.
+fn trim_part_to(part_path: &Path, len: u64) -> bool {
+    match fs::metadata(part_path) {
+        Ok(meta) if meta.is_file() && meta.len() >= len => {}
+        _ => return false,
+    }
+    let Ok(file) = fs::OpenOptions::new().write(true).open(part_path) else {
+        return false;
+    };
+    if !try_lock_part(&file) {
+        return false;
+    }
+    let trimmed = match file.metadata() {
+        Ok(meta) if meta.len() == len => true,
+        Ok(meta) if meta.len() > len => file.set_len(len).is_ok(),
+        _ => false,
+    };
+    let _ = file.unlock();
+    trimmed
 }
 
 fn serialize_resume_state(state: &ResumeState) -> Result<String, RwgetError> {

@@ -1573,10 +1573,11 @@ pub fn subdir_p(d1: &str, d2: &str, ignore_case: bool) -> bool {
     if d2.len() < d1.len() {
         return false;
     }
+    let prefix = &d2.as_bytes()[..d1.len()];
     let prefix_match = if ignore_case {
-        d2[..d1.len()].eq_ignore_ascii_case(d1)
+        prefix.eq_ignore_ascii_case(d1.as_bytes())
     } else {
-        &d2[..d1.len()] == d1
+        prefix == d1.as_bytes()
     };
     if !prefix_match {
         return false;
@@ -1657,14 +1658,17 @@ fn in_acclist(patterns: &[String], name: &str, ignore_case: bool) -> bool {
 }
 
 fn match_tail(s: &str, tail: &str, ignore_case: bool) -> bool {
+    // Compare bytes: slicing `s` by length could split a multi-byte character. UTF-8 is
+    // self-synchronizing, so a byte-suffix match is always a character-suffix match.
+    let (s, tail) = (s.as_bytes(), tail.as_bytes());
     if s.len() < tail.len() {
         return false;
     }
-    let slice = &s[s.len() - tail.len()..];
+    let suffix = &s[s.len() - tail.len()..];
     if ignore_case {
-        slice.eq_ignore_ascii_case(tail)
+        suffix.eq_ignore_ascii_case(tail)
     } else {
-        slice == tail
+        suffix == tail
     }
 }
 
@@ -1674,7 +1678,7 @@ fn has_html_suffix(filename: &str) -> bool {
     };
     ext.eq_ignore_ascii_case("html")
         || ext.eq_ignore_ascii_case("htm")
-        || (ext.len() == 5 && ext[1..].eq_ignore_ascii_case("html"))
+        || (ext.len() == 5 && ext.as_bytes()[1..].eq_ignore_ascii_case(b"html"))
 }
 
 fn is_html_content_type(ct: Option<&str>) -> bool {
@@ -1886,6 +1890,25 @@ mod tests {
         subdir_p, url_dir,
     };
     use crate::config::Options;
+
+    #[test]
+    fn accept_and_reject_suffixes_handle_multibyte_names() {
+        let mut options = Options {
+            accept: vec![".jpeg".to_string(), "图.txt".to_string()],
+            ..Options::default()
+        };
+        assert!(!is_filename_acceptable(&options, "图.htm"));
+        assert!(!is_filename_acceptable(&options, "\u{FFFD}.txt"));
+        assert!(is_filename_acceptable(&options, "照片.jpeg"));
+        assert!(is_filename_acceptable(&options, "大图.txt"));
+        options.ignore_case = true;
+        assert!(!is_filename_acceptable(&options, "图.htm"));
+        assert!(is_filename_acceptable(&options, "照片.JPEG"));
+
+        assert!(!super::has_html_suffix("x.中ab"));
+        assert!(super::has_html_suffix("图.shtml"));
+        assert!(!subdir_p("ab", "图", false));
+    }
 
     #[test]
     fn domain_matching_handles_exact_subdomain_dot_prefix_and_exclusions() {
