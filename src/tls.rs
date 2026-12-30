@@ -366,6 +366,7 @@ impl TlsConfig {
             HttpVersionPolicy::Auto => (builder, &[b"h2", b"http/1.1"]),
             // A server that ignores ALPN must never receive an HTTP/1.1 request.
             HttpVersionPolicy::Http2 => (builder.http2_prior_knowledge(), &[b"h2"]),
+            HttpVersionPolicy::Http3 => unreachable!("HTTP/3 does not use this client"),
         };
         let alpn = alpn.iter().map(|name| name.to_vec()).collect();
         let rustls_cfg = self.build_rustls_client_config(alpn, true)?;

@@ -7,6 +7,9 @@ pub mod fixture;
 pub mod ftp;
 #[allow(dead_code)]
 pub mod h2_server;
+#[cfg(feature = "http3")]
+#[allow(dead_code)]
+pub mod h3_server;
 pub mod http;
 pub mod http_proxy;
 pub mod sandbox;

@@ -12,6 +12,8 @@ pub mod error;
 pub mod ftp;
 pub mod ftp_ls;
 pub mod html_css;
+#[cfg(feature = "http3")]
+mod http3;
 mod interrupt;
 pub mod mirror;
 pub mod netrc;
@@ -758,7 +760,7 @@ HTTP, cookies, auth, scripting, compression, HSTS, and proxy:\n\
        --compression=TYPE          content compression: auto, gzip, or none (default none)\n\
        --max-redirect=NUMBER       maximum redirections allowed per page (default 20)\n\
        --no-cache                  disallow server-cached data\n\
-       --http-version=VERSION      1.1, auto (HTTPS may use HTTP/2) or 2 (default 1.1)\n\
+       --http-version=VERSION      1.1, auto (HTTPS may use HTTP/2), 2 or 3 (default 1.1)\n\
        --no-http-keep-alive        disable HTTP keep-alive (persistent connections)\n\
        --ignore-length             ignore `Content-Length' header field\n\
        --method=HTTPMethod         use method \"HTTPMethod\" in the header\n\

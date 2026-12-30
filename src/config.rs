@@ -1372,12 +1372,30 @@ impl Options {
     }
 
     fn check_http_version(&self) -> Result<(), RwgetError> {
-        match (self.http_version, self.http1_only_option()) {
-            (HttpVersionPolicy::Http2, Some(name)) => Err(RwgetError::new(
+        if !self.http_version.is_required() {
+            return Ok(());
+        }
+        let (version, conflict) = match self.http_version {
+            HttpVersionPolicy::Http3 => {
+                let has_body = self.post_data.is_some() || self.post_file.is_some();
+                let method = self.method.as_deref().unwrap_or("GET");
+                let quic_conflict = if has_body || !matches!(method, "GET" | "HEAD") {
+                    Some("a method other than GET and HEAD")
+                } else if self.secure_protocol == SecureProtocol::Tls12 {
+                    Some("--secure-protocol=TLSv1_2")
+                } else {
+                    None
+                };
+                (3, quic_conflict)
+            }
+            _ => (2, None),
+        };
+        match conflict.or_else(|| self.http1_only_option()) {
+            Some(name) => Err(RwgetError::new(
                 WgetExitCode::ParseError,
-                format!("rwget: --http-version=2 cannot be combined with {name}."),
+                format!("rwget: --http-version={version} cannot be combined with {name}."),
             )),
-            _ => Ok(()),
+            None => Ok(()),
         }
     }
 

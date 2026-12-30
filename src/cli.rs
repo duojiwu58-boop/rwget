@@ -35,9 +35,18 @@ pub enum HttpVersionPolicy {
     Auto,
     /// `2`: fail instead of falling back to HTTP/1.1.
     Http2,
+    /// `3`: use QUIC and never fall back to TCP.
+    Http3,
 }
 
-/// Parses `--http-version=1.1|auto|2` (case-insensitive).
+impl HttpVersionPolicy {
+    /// Returns `true` if a specific version is mandatory, which needs HTTPS.
+    pub fn is_required(self) -> bool {
+        matches!(self, Self::Http2 | Self::Http3)
+    }
+}
+
+/// Parses `--http-version=1.1|auto|2|3` (case-insensitive).
 pub fn parse_http_version(
     option_label: &str,
     value: &str,
@@ -46,9 +55,12 @@ pub fn parse_http_version(
         "1.1" => Ok(HttpVersionPolicy::Http1),
         "auto" => Ok(HttpVersionPolicy::Auto),
         "2" => Ok(HttpVersionPolicy::Http2),
+        "3" => Ok(HttpVersionPolicy::Http3),
         _ => Err(RwgetError::new(
             WgetExitCode::ParseError,
-            format!("rwget: {option_label}: Invalid HTTP version '{value}'; use 1.1, auto or 2."),
+            format!(
+                "rwget: {option_label}: Invalid HTTP version '{value}'; use 1.1, auto, 2 or 3."
+            ),
         )),
     }
 }
@@ -338,7 +350,7 @@ pub enum CliAction {
     SetJobs(usize),
     /// `--segments=N`
     SetSegments(usize),
-    /// `--http-version=1.1|auto|2`
+    /// `--http-version=1.1|auto|2|3`
     SetHttpVersion(HttpVersionPolicy),
     /// `--sha256=HEX` (one per URL, in order)
     AddSha256(Sha256Digest),

@@ -26,6 +26,8 @@ use url::Url;
 use crate::cli::{HttpVersionPolicy, PreferFamily};
 use crate::config::Options;
 use crate::error::{ErrorDetail, RwgetError, WgetExitCode};
+#[cfg(feature = "http3")]
+use crate::http3;
 use crate::proxy::ProxyRoute;
 use crate::retry::{cancelled_error, CancellationToken};
 use crate::tls::{
@@ -394,8 +396,14 @@ pub struct StreamStats {
 
 /// Streaming HTTP/HTTPS response whose body is read incrementally without full-body buffering.
 pub struct TransportResponse {
-    inner: reqwest::Response,
+    inner: ResponseInner,
     slot: Option<OwnedSemaphorePermit>,
+}
+
+enum ResponseInner {
+    Tcp(reqwest::Response),
+    #[cfg(feature = "http3")]
+    Quic(Box<http3::Http3Response>),
 }
 
 impl TransportResponse {
@@ -407,27 +415,51 @@ impl TransportResponse {
 
     /// Returns the HTTP status code.
     pub fn status(&self) -> StatusCode {
-        self.inner.status()
+        match &self.inner {
+            ResponseInner::Tcp(response) => response.status(),
+            #[cfg(feature = "http3")]
+            ResponseInner::Quic(response) => response.status,
+        }
     }
 
     /// Returns the HTTP protocol version.
     pub fn version(&self) -> Version {
-        self.inner.version()
+        match &self.inner {
+            ResponseInner::Tcp(response) => response.version(),
+            #[cfg(feature = "http3")]
+            ResponseInner::Quic(_) => Version::HTTP_3,
+        }
     }
 
     /// Returns the response headers.
     pub fn headers(&self) -> &HeaderMap {
-        self.inner.headers()
+        match &self.inner {
+            ResponseInner::Tcp(response) => response.headers(),
+            #[cfg(feature = "http3")]
+            ResponseInner::Quic(response) => &response.headers,
+        }
     }
 
     /// Returns the exact response body length if known from HTTP framing.
     pub fn content_length(&self) -> Option<u64> {
-        self.inner.content_length()
+        match &self.inner {
+            ResponseInner::Tcp(response) => response.content_length(),
+            #[cfg(feature = "http3")]
+            ResponseInner::Quic(response) => {
+                crate::resume::parse_strict_content_length(&response.headers)
+                    .ok()
+                    .flatten()
+            }
+        }
     }
 
     /// Returns the URL of this response.
     pub fn url(&self) -> &Url {
-        self.inner.url()
+        match &self.inner {
+            ResponseInner::Tcp(response) => response.url(),
+            #[cfg(feature = "http3")]
+            ResponseInner::Quic(response) => &response.url,
+        }
     }
 
     /// Reads the next chunk from the streaming response body, returning `Ok(None)` at EOF.
@@ -443,30 +475,31 @@ impl TransportResponse {
         &mut self,
         ignore_length: bool,
     ) -> Result<Option<Bytes>, RwgetError> {
-        match self.inner.chunk().await {
-            Ok(chunk) => {
-                if chunk.is_none() {
-                    self.slot = None;
+        let chunk = match &mut self.inner {
+            ResponseInner::Tcp(response) => match response.chunk().await {
+                Ok(chunk) => chunk,
+                // Ignoring a declared length must not hide a broken chunk stream.
+                Err(err)
+                    if ignore_length
+                        && response
+                            .headers()
+                            .contains_key(http::header::CONTENT_LENGTH)
+                        && !response
+                            .headers()
+                            .contains_key(http::header::TRANSFER_ENCODING)
+                        && is_incomplete_body_eof(&err) =>
+                {
+                    None
                 }
-                Ok(chunk)
-            }
-            // Ignoring a declared length must not hide a broken chunk stream.
-            Err(err)
-                if ignore_length
-                    && self
-                        .inner
-                        .headers()
-                        .contains_key(http::header::CONTENT_LENGTH)
-                    && !self
-                        .inner
-                        .headers()
-                        .contains_key(http::header::TRANSFER_ENCODING)
-                    && is_incomplete_body_eof(&err) =>
-            {
-                Ok(None)
-            }
-            Err(err) => Err(classify_reqwest_error(&err)),
+                Err(err) => return Err(classify_reqwest_error(&err)),
+            },
+            #[cfg(feature = "http3")]
+            ResponseInner::Quic(response) => response.next_chunk(ignore_length).await?,
+        };
+        if chunk.is_none() {
+            self.slot = None;
         }
+        Ok(chunk)
     }
 
     /// Streams the remaining response body directly into `writer` chunk-by-chunk,
@@ -523,6 +556,8 @@ pub struct TransportClient {
     clients: Mutex<HashMap<ProxyRoute, reqwest::Client>>,
     dns_cache: Arc<Mutex<HashMap<String, Vec<SocketAddr>>>>,
     request_slots: Arc<Semaphore>,
+    #[cfg(feature = "http3")]
+    http3: http3::Http3Client,
 }
 
 impl TransportClient {
@@ -533,6 +568,8 @@ impl TransportClient {
             clients: Mutex::new(HashMap::new()),
             dns_cache: Arc::new(Mutex::new(HashMap::new())),
             request_slots: Arc::new(Semaphore::new(MAX_REQUESTS_IN_FLIGHT)),
+            #[cfg(feature = "http3")]
+            http3: http3::Http3Client::default(),
         }
     }
 
@@ -665,12 +702,15 @@ impl TransportClient {
             }
         }
 
-        let requires_http2 = self.config.http_version == HttpVersionPolicy::Http2;
-        if requires_http2 && request.url.scheme() != "https" {
+        let version = self.config.http_version;
+        if version.is_required() && request.url.scheme() != "https" {
             return Err(RwgetError::new(
                 WgetExitCode::ProtocolError,
-                "rwget: --http-version=2 requires an https:// URL",
+                "rwget: --http-version=2 and 3 require an https:// URL",
             ));
+        }
+        if version == HttpVersionPolicy::Http3 {
+            return self.send_http3(request).await;
         }
 
         // Enforce `-4`/`-6` on IP literal targets when connecting directly (since Reqwest
@@ -707,7 +747,7 @@ impl TransportClient {
         }
 
         let response = req_builder.send().await.map_err(|err| {
-            if requires_http2 {
+            if version == HttpVersionPolicy::Http2 {
                 classify_required_http2_error(&err)
             } else {
                 classify_reqwest_error(&err)
@@ -715,9 +755,41 @@ impl TransportClient {
         })?;
 
         Ok(TransportResponse {
-            inner: response,
+            inner: ResponseInner::Tcp(response),
             slot: None,
         })
+    }
+
+    /// Sends a request over QUIC. Proxied hops fail before the target is resolved, so nothing
+    /// about them reaches the local network.
+    async fn send_http3(&self, request: TransportRequest) -> Result<TransportResponse, RwgetError> {
+        let unavailable = |reason: &str| {
+            RwgetError::new(
+                WgetExitCode::ProtocolError,
+                format!("rwget: --http-version=3 {reason}"),
+            )
+        };
+        if request.route != ProxyRoute::Direct {
+            return Err(unavailable("cannot be used through a proxy"));
+        }
+        #[cfg(not(feature = "http3"))]
+        return Err(unavailable("is not included in this build"));
+        #[cfg(feature = "http3")]
+        {
+            let host = request.url.host_str().unwrap_or_default();
+            let port = request.url.port_or_known_default().unwrap_or(443);
+            let addrs = self.resolve_host_addrs(host, port).await?;
+            let options = http3::ConnectOptions {
+                tls: &self.config.tls,
+                local_address: self.config.local_address,
+                connect_timeout: self.config.connect_timeout,
+            };
+            let response = self.http3.send(request, &addrs, options).await?;
+            Ok(TransportResponse {
+                inner: ResponseInner::Quic(Box::new(response)),
+                slot: None,
+            })
+        }
     }
 
     fn client_for_route(&self, route: &ProxyRoute) -> Result<reqwest::Client, RwgetError> {

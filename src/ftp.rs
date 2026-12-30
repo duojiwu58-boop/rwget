@@ -36,7 +36,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
 use url::Url;
 
-use crate::cli::{HttpVersionPolicy, OutputDocument, UserHeader};
+use crate::cli::{OutputDocument, UserHeader};
 use crate::config::{Options, Verbosity};
 use crate::download::{
     combine_optional_errors, compute_wait_duration, flush_warc_http_response, flush_warc_on_result,
@@ -346,10 +346,10 @@ where
             ))
             .await
         }
-        ProxyRoute::Http(_) if options.http_version == HttpVersionPolicy::Http2 => {
+        ProxyRoute::Http(_) if options.http_version.is_required() => {
             let err = RwgetError::new(
                 WgetExitCode::ProtocolError,
-                "rwget: --http-version=2 cannot fetch FTP URLs through an HTTP proxy",
+                "rwget: FTP URLs behind an HTTP proxy cannot use --http-version=2 or 3",
             );
             log_error(options.verbosity, stderr, &err);
             Err(err)

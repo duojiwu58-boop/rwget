@@ -15,16 +15,24 @@ path = "src/lib.rs"
 name = "wget"
 path = "src/main.rs"
 
+[features]
+default = ["http3"]
+# `--http-version=3` over QUIC.
+http3 = ["dep:h3", "dep:h3-quinn", "dep:quinn"]
+
 [dependencies]
 base64 = "0.22"
 bytes = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 h2 = "0.4"
+h3 = { version = "0.0.9", optional = true }
+h3-quinn = { version = "0.0.12", optional = true }
 http = "1"
 httpdate = "1"
 md-5 = "0.10"
 psl = "2"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["http2", "socks", "stream", "rustls-tls-native-roots"] }
 ring = "0.17"
