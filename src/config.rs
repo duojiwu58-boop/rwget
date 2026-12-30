@@ -14,12 +14,14 @@
 //!   suppresses fallback to `USERPROFILE`/`HOMEDRIVE`+`HOMEPATH`/`exe_dir`), `USERPROFILE`
 //!   (empty falls through), `HOMEDRIVE` + `HOMEPATH` (both must be non-empty), `exe_dir`.
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::checksum::{self, ExpectedSha256, Sha256Digest};
 use crate::cli::{
     format_redacted_cli_args, is_sensitive_directive_name, normalize_directive_name, parse_args,
     parse_cert_file_type, parse_check_certificate, parse_comma_list_opt, parse_compression_mode,
@@ -307,6 +309,10 @@ pub struct Options {
     pub max_redirect: usize,
     /// Maximum number of independent files downloaded at once (`--jobs`, default `1`).
     pub jobs: usize,
+    /// Digests from `--sha256`, one per URL of the batch in order.
+    pub sha256: Vec<Sha256Digest>,
+    /// Digest bound to the single URL these options are used for ([`Options::for_url`]).
+    pub expected_sha256: Option<ExpectedSha256>,
     /// Ordered custom HTTP headers from `--header` / `.wgetrc` `header`.
     pub user_headers: Vec<UserHeader>,
     /// Custom `User-Agent` header (`None` = default `rwget/<version>`, `Some("")` = omit).
@@ -605,6 +611,8 @@ impl Default for Options {
             spider: false,
             max_redirect: DEFAULT_MAX_REDIRECT,
             jobs: 1,
+            sha256: Vec::new(),
+            expected_sha256: None,
             user_headers: Vec::new(),
             user_agent: None,
             referer: None,
@@ -788,6 +796,8 @@ impl fmt::Debug for Options {
             .field("spider", &self.spider)
             .field("max_redirect", &self.max_redirect)
             .field("jobs", &self.jobs)
+            .field("sha256", &self.sha256)
+            .field("expected_sha256", &self.expected_sha256)
             .field("user_headers", &self.user_headers)
             .field("user_agent", &self.user_agent)
             .field("referer", &referer)
@@ -1324,6 +1334,22 @@ pub fn resolve_home_dir(env: &EnvSnapshot, exe_dir: &Path) -> Option<PathBuf> {
         Some(exe_dir.to_path_buf())
     } else {
         None
+    }
+}
+
+impl Options {
+    /// Returns the options for the URL at `index` of a batch, with its `--sha256` digest bound.
+    pub(crate) fn for_url(&self, index: usize) -> Cow<'_, Self> {
+        match self.sha256.get(index) {
+            None => Cow::Borrowed(self),
+            Some(&digest) => Cow::Owned(Self {
+                expected_sha256: Some(ExpectedSha256 {
+                    url_number: index + 1,
+                    digest,
+                }),
+                ..self.clone()
+            }),
+        }
     }
 }
 
@@ -1958,6 +1984,7 @@ struct BuilderState {
     spider: bool,
     max_redirect: usize,
     jobs: usize,
+    sha256: Vec<Sha256Digest>,
     user_headers: Vec<UserHeader>,
     user_agent: Option<String>,
     referer: Option<String>,
@@ -2128,6 +2155,7 @@ impl BuilderState {
             spider: false,
             max_redirect: DEFAULT_MAX_REDIRECT,
             jobs: 1,
+            sha256: Vec::new(),
             user_headers: Vec::new(),
             user_agent: None,
             referer: None,
@@ -2625,6 +2653,8 @@ impl BuilderState {
             spider: self.spider,
             max_redirect: self.max_redirect,
             jobs: self.jobs,
+            sha256: self.sha256,
+            expected_sha256: None,
             user_headers: self.user_headers,
             user_agent: self.user_agent,
             referer: self.referer,
@@ -2868,6 +2898,7 @@ pub fn resolve(ctx: &RunContext) -> Result<ResolvedCommand, RwgetError> {
             CliAction::SetSpider(v) => state.spider = v,
             CliAction::SetMaxRedirect(n) => state.max_redirect = n,
             CliAction::SetJobs(n) => state.jobs = n,
+            CliAction::AddSha256(digest) => state.sha256.push(digest),
             CliAction::AddHeader(Some(h)) => state.user_headers.push(h),
             CliAction::AddHeader(None) => state.user_headers.clear(),
             CliAction::SetUserAgent(ua) => state.user_agent = Some(ua),
@@ -3051,6 +3082,9 @@ pub fn resolve(ctx: &RunContext) -> Result<ResolvedCommand, RwgetError> {
     // Step 3: Post-parse dependency / conflict checks.
     let redacted_cli_args = format_redacted_cli_args(&ctx.args);
     let options = state.finish(parsed.urls.len(), &ctx.env, redacted_cli_args)?;
+    if !options.sha256.is_empty() {
+        checksum::check_options(&options)?;
+    }
     Ok(ResolvedCommand::Download {
         options: Box::new(options),
         urls: parsed.urls,

@@ -23,6 +23,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use url::Url;
 
 use crate::auth::{self, AuthSchemeUsed, OriginCredentials};
+use crate::checksum;
 use crate::cli::{
     is_sensitive_header_name, CompressionMode, DotProgressStyle, OutputDocument, ProgressStyle,
     UserHeader,
@@ -878,6 +879,54 @@ where
 /// shared [`SessionState`] (for sequential multi-URL batches sharing cookies and HSTS).
 #[allow(clippy::too_many_arguments)]
 pub async fn download_url_with_session<O, E>(
+    client: &TransportClient,
+    options: &Options,
+    initial_url: Url,
+    cwd: &Path,
+    controls: &DownloadControls,
+    session: &mut SessionState,
+    stdout: &mut O,
+    stderr: &mut E,
+) -> Result<DownloadOutcome, RwgetError>
+where
+    O: Write,
+    E: Write,
+{
+    let outcome = Box::pin(download_url_before_final_check(
+        client,
+        options,
+        initial_url,
+        cwd,
+        controls,
+        session,
+        stdout,
+        stderr,
+    ))
+    .await?;
+
+    // New files were verified before they were committed. Every other success either kept a
+    // local file or saved none, and must not pass `--sha256` unchecked.
+    let Some(expected) = options.expected_sha256 else {
+        return Ok(outcome);
+    };
+    let checked = match &outcome.saved_path {
+        Some(path) if outcome.skipped_existing => {
+            checksum::verify_saved_file(path, expected, &controls.cancel).await
+        }
+        Some(_) => Ok(()),
+        None => Err(checksum::nothing_to_verify(expected)),
+    };
+    match checked {
+        Ok(()) => Ok(outcome),
+        Err(err) => {
+            log_error(options.verbosity, stderr, &err);
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_url_before_final_check<O, E>(
     client: &TransportClient,
     options: &Options,
     initial_url: Url,
@@ -2548,7 +2597,13 @@ pub(crate) fn flush_warc_on_result(
     body_err: Option<&RwgetError>,
 ) -> Result<(), RwgetError> {
     let truncated = body_err
-        .filter(|err| err.detail() != ErrorDetail::RangeContinuation)
+        .filter(|err| {
+            // The response itself was captured completely in both cases.
+            !matches!(
+                err.detail(),
+                ErrorDetail::RangeContinuation | ErrorDetail::ChecksumMismatch
+            )
+        })
         .map(warc_truncated_reason);
     flush_warc_http_response(
         warc,
@@ -2940,6 +2995,14 @@ async fn handle_full_file_response<E: Write>(
         }
         Ok(())
     });
+    let stream_res = match stream_res {
+        Ok(()) => {
+            staged
+                .verify_sha256(options.expected_sha256, &controls.cancel)
+                .await
+        }
+        failed => failed,
+    };
     match stream_res {
         Ok(()) => {
             let total_output_bytes = header_bytes_written.saturating_add(body_bytes_written);
@@ -2979,6 +3042,8 @@ async fn handle_full_file_response<E: Write>(
                 content_type,
             })
         }
+        // Dropping the staged file here keeps rejected content out of `-c` progress.
+        Err(err) if err.detail() == ErrorDetail::ChecksumMismatch => Err(err),
         Err(err) => {
             if !is_decompressing && !options.save_headers && body_bytes_written > 0 {
                 let _ = staged.flush();
@@ -3462,6 +3527,7 @@ async fn handle_partial_content_response<E: Write>(
                 }
             };
 
+            let before_attempt = partial.resume_state(initial_url);
             partial.validator.merge_from_headers(response.headers());
             partial.expected_total = Some(validated.total);
             if let OutputPlan::ResumeFile { target_path, .. } = output_plan {
@@ -3489,12 +3555,19 @@ async fn handle_partial_content_response<E: Write>(
             .await;
 
             partial.bytes_written = partial.bytes_written.saturating_add(received_this_resp);
+            let is_complete = received_this_resp == validated.expected_chunk_len
+                && partial.remote_offset() == validated.total;
+            let stream_res = match stream_res {
+                Ok(()) if is_complete => {
+                    part_file
+                        .verify_sha256(options.expected_sha256, &controls.cancel)
+                        .await
+                }
+                other => other,
+            };
 
             match stream_res {
-                Ok(())
-                    if received_this_resp == validated.expected_chunk_len
-                        && partial.remote_offset() == validated.total =>
-                {
+                Ok(()) if is_complete => {
                     let target_path = match output_plan {
                         OutputPlan::ResumeFile { target_path, .. } => target_path,
                         _ => unreachable!("OnDiskSidecar only used with ResumeFile"),
@@ -3555,6 +3628,10 @@ async fn handle_partial_content_response<E: Write>(
                             validated.total
                         ),
                     ))
+                }
+                Err(err) if err.detail() == ErrorDetail::ChecksumMismatch => {
+                    part_file.restore(&state_path, &before_attempt)?;
+                    Err(err)
                 }
                 Err(err) => {
                     part_file.flush_partial()?;
@@ -3782,12 +3859,19 @@ async fn stream_into_staged_partial<E: Write>(
     .await;
 
     partial.bytes_written = partial.bytes_written.saturating_add(received_this_resp);
+    let is_complete = received_this_resp == validated.expected_chunk_len
+        && partial.remote_offset() == validated.total;
+    let stream_res = match stream_res {
+        Ok(()) if is_complete => {
+            staged
+                .verify_sha256(options.expected_sha256, &controls.cancel)
+                .await
+        }
+        other => other,
+    };
 
     match stream_res {
-        Ok(())
-            if received_this_resp == validated.expected_chunk_len
-                && partial.remote_offset() == validated.total =>
-        {
+        Ok(()) if is_complete => {
             let content_type = extract_content_type(response.headers());
             let commit_plan = partial.resolved_plan.as_ref().unwrap_or(output_plan);
             let saved_path = commit_staged_for_plan(staged, commit_plan, options, server_mtime)?;
@@ -3840,7 +3924,7 @@ async fn stream_into_staged_partial<E: Write>(
             ))
         }
         Err(err) => {
-            if partial.bytes_written == 0 {
+            if partial.bytes_written == 0 || err.detail() == ErrorDetail::ChecksumMismatch {
                 *partial = PartialTransferState::fresh();
             } else {
                 let _ = staged.flush();
@@ -3975,11 +4059,14 @@ async fn handle_range_not_satisfiable<E: Write>(
                 _ => unreachable!("OnDiskSidecar only used with ResumeFile"),
             };
             // The request (and possibly a HEAD probe) ran without holding a file lock.
-            let file = PartFile::open_verified(
+            let mut file = PartFile::open_verified(
                 &part_path,
                 &state_path,
                 &partial.resume_state(initial_url),
             )?;
+            // On failure the partial file and its state stay exactly as they are.
+            file.verify_sha256(options.expected_sha256, &controls.cancel)
+                .await?;
             let saved = file.commit_replace_with_options(
                 target_path,
                 options.backups,
@@ -3989,7 +4076,16 @@ async fn handle_range_not_satisfiable<E: Write>(
             let _ = fs::remove_file(&state_path);
             saved
         }
-        ActiveFileBacking::InMemoryStaged(staged) => {
+        ActiveFileBacking::InMemoryStaged(mut staged) => {
+            if let Err(err) = staged
+                .verify_sha256(options.expected_sha256, &controls.cancel)
+                .await
+            {
+                if err.detail() != ErrorDetail::ChecksumMismatch {
+                    partial.backing = ActiveFileBacking::InMemoryStaged(staged);
+                }
+                return Err(err);
+            }
             let commit_plan = partial.resolved_plan.as_ref().unwrap_or(output_plan);
             commit_staged_for_plan(staged, commit_plan, options, server_mtime)?
         }

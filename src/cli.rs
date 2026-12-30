@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use http::header::{HeaderName, HeaderValue};
 
+use crate::checksum::Sha256Digest;
 use crate::error::{RwgetError, WgetExitCode};
 
 /// Highest accepted `--jobs` value.
@@ -304,6 +305,8 @@ pub enum CliAction {
     SetMaxRedirect(usize),
     /// `--jobs=N`
     SetJobs(usize),
+    /// `--sha256=HEX` (one per URL, in order)
+    AddSha256(Sha256Digest),
     /// `--header=STRING` (`None` clears all previously configured headers)
     AddHeader(Option<UserHeader>),
     /// `-U AGENT` / `--user-agent=AGENT` (`""` omits `User-Agent`)
@@ -600,6 +603,7 @@ impl fmt::Debug for CliAction {
             Self::SetSpider(v) => f.debug_tuple("SetSpider").field(v).finish(),
             Self::SetMaxRedirect(v) => f.debug_tuple("SetMaxRedirect").field(v).finish(),
             Self::SetJobs(v) => f.debug_tuple("SetJobs").field(v).finish(),
+            Self::AddSha256(v) => f.debug_tuple("AddSha256").field(v).finish(),
             Self::AddHeader(v) => f.debug_tuple("AddHeader").field(v).finish(),
             Self::SetUserAgent(v) => f.debug_tuple("SetUserAgent").field(v).finish(),
             Self::SetReferer(v) => f
@@ -2056,6 +2060,13 @@ fn parse_long_option(
             let val = take_required_long_value("jobs", attached_val, args, idx)?;
             let text = os_to_utf8("--jobs", &val, false)?;
             actions.push(CliAction::SetJobs(parse_count("--jobs", &text, MAX_JOBS)?));
+        }
+        "sha256" => {
+            let val = take_required_long_value("sha256", attached_val, args, idx)?;
+            let text = os_to_utf8("--sha256", &val, false)?;
+            actions.push(CliAction::AddSha256(Sha256Digest::parse(
+                "--sha256", &text,
+            )?));
         }
         "max-redirect" => {
             let val = take_required_long_value("max-redirect", attached_val, args, idx)?;

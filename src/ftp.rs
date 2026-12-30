@@ -1461,6 +1461,52 @@ impl ActiveFileSink {
         }
     }
 
+    /// Checks the finished file against `--sha256` before it may be committed.
+    ///
+    /// Rejected content is discarded, and an on-disk partial file returns to the state
+    /// recorded in `partial`. After any other failure the complete transfer described by the
+    /// remaining arguments is kept as progress.
+    #[allow(clippy::too_many_arguments)]
+    async fn verified(
+        mut self,
+        options: &Options,
+        controls: &DownloadControls,
+        initial_url: &Url,
+        partial: &mut FtpPartialState,
+        remote_base_offset: u64,
+        bytes_written: u64,
+        expected_total: Option<u64>,
+        validator: ResourceValidator,
+    ) -> Result<Self, RwgetError> {
+        let expected = options.expected_sha256;
+        let verdict = match &mut self {
+            Self::Staged(staged) => staged.verify_sha256(expected, &controls.cancel).await,
+            Self::Part { file, .. } => file.verify_sha256(expected, &controls.cancel).await,
+        };
+        let Err(err) = verdict else {
+            return Ok(self);
+        };
+        if err.detail() == ErrorDetail::ChecksumMismatch {
+            let before = partial.resume_state(initial_url);
+            *partial = FtpPartialState::fresh();
+            if let Self::Part {
+                file, state_path, ..
+            } = self
+            {
+                file.restore(&state_path, &before)?;
+            }
+        } else {
+            self.preserve_into_partial(
+                partial,
+                remote_base_offset,
+                bytes_written,
+                expected_total,
+                validator,
+            );
+        }
+        Err(err)
+    }
+
     fn commit(
         self,
         output_plan: &OutputPlan,
@@ -1580,19 +1626,17 @@ fn open_file_sink(
     }
 }
 
-fn commit_already_complete_partial(
+async fn commit_already_complete_partial(
     output_plan: &OutputPlan,
     initial_url: &Url,
     options: &Options,
+    controls: &DownloadControls,
     partial: &mut FtpPartialState,
     mtime: Option<SystemTime>,
 ) -> Result<(PathBuf, bool), RwgetError> {
     let backing = std::mem::replace(&mut partial.backing, FtpFileBacking::None);
-    match backing {
-        FtpFileBacking::InMemoryStaged(staged) => {
-            let committed = ActiveFileSink::Staged(staged).commit(output_plan, options, mtime)?;
-            Ok((committed, false))
-        }
+    let sink = match backing {
+        FtpFileBacking::InMemoryStaged(staged) => ActiveFileSink::Staged(staged),
         FtpFileBacking::OnDiskSidecar {
             part_path,
             state_path,
@@ -1606,27 +1650,49 @@ fn commit_already_complete_partial(
                     &partial.resume_state(initial_url),
                 )?,
             };
-            let committed = ActiveFileSink::Part {
+            ActiveFileSink::Part {
                 file,
                 part_path,
                 state_path,
             }
-            .commit(output_plan, options, mtime)?;
-            Ok((committed, false))
         }
         FtpFileBacking::OnDiskExistingTarget { target_path } => {
             remove_sidecar_files(&target_path);
-            Ok((target_path, true))
+            return Ok((target_path, true));
         }
-        FtpFileBacking::None => match output_plan {
-            OutputPlan::ResumeFile { target_path, .. }
-            | OutputPlan::OverwriteFile { target_path, .. } => Ok((target_path.clone(), false)),
-            _ => Err(RwgetError::new(
-                WgetExitCode::FileIoError,
-                "rwget: cannot commit already-complete file without target path",
-            )),
-        },
-    }
+        FtpFileBacking::None => {
+            return match output_plan {
+                // Nothing was verified here, so `--sha256` treats it as a pre-existing file.
+                OutputPlan::ResumeFile { target_path, .. }
+                | OutputPlan::OverwriteFile { target_path, .. } => {
+                    Ok((target_path.clone(), options.expected_sha256.is_some()))
+                }
+                _ => Err(RwgetError::new(
+                    WgetExitCode::FileIoError,
+                    "rwget: cannot commit already-complete file without target path",
+                )),
+            };
+        }
+    };
+    let (base, written, total, validator) = (
+        partial.remote_base_offset,
+        partial.bytes_written,
+        partial.expected_total,
+        partial.validator.clone(),
+    );
+    let sink = sink
+        .verified(
+            options,
+            controls,
+            initial_url,
+            partial,
+            base,
+            written,
+            total,
+            validator,
+        )
+        .await?;
+    Ok((sink.commit(output_plan, options, mtime)?, false))
 }
 
 // ===========================================================================
@@ -2020,9 +2086,11 @@ where
                     output_plan,
                     initial_url,
                     options,
+                    controls,
                     partial,
                     commit_mtime,
-                )?;
+                )
+                .await?;
                 *partial = FtpPartialState::fresh();
                 if options.preserve_permissions {
                     if let Some(mode) = mode_bits {
@@ -2484,7 +2552,7 @@ where
                             active_remote_base,
                             total_local_bytes,
                             expected_remote_total,
-                            effective_validator,
+                            effective_validator.clone(),
                         );
                     } else {
                         *partial = FtpPartialState::fresh();
@@ -2510,6 +2578,18 @@ where
                 }
             }
 
+            let sink = sink
+                .verified(
+                    options,
+                    controls,
+                    initial_url,
+                    partial,
+                    active_remote_base,
+                    total_local_bytes,
+                    expected_remote_total,
+                    effective_validator,
+                )
+                .await?;
             let saved_path = sink.commit(output_plan, options, commit_mtime)?;
             *partial = FtpPartialState::fresh();
             if options.preserve_permissions {
@@ -4281,8 +4361,25 @@ where
                     } else {
                         None
                     };
-                    let commit_res = sink.commit(output_plan, options, proxy_mtime);
-                    *partial = FtpPartialState::fresh();
+                    let commit_res = match sink
+                        .verified(
+                            options,
+                            controls,
+                            initial_url,
+                            partial,
+                            active_remote_base,
+                            total_local_bytes,
+                            Some(validated.total),
+                            response_validator,
+                        )
+                        .await
+                    {
+                        Ok(sink) => {
+                            *partial = FtpPartialState::fresh();
+                            sink.commit(output_plan, options, proxy_mtime)
+                        }
+                        Err(err) => Err(err),
+                    };
                     let flush_res = flush_warc_http_response(
                         warc.as_deref_mut(),
                         warc_resp_capture.take(),
@@ -4572,8 +4669,25 @@ where
                 } else {
                     None
                 };
-                let commit_res = sink.commit(output_plan, options, proxy_mtime);
-                *partial = FtpPartialState::fresh();
+                let commit_res = match sink
+                    .verified(
+                        options,
+                        controls,
+                        initial_url,
+                        partial,
+                        skip_prefix,
+                        output_bytes_written,
+                        content_length,
+                        response_validator,
+                    )
+                    .await
+                {
+                    Ok(sink) => {
+                        *partial = FtpPartialState::fresh();
+                        sink.commit(output_plan, options, proxy_mtime)
+                    }
+                    Err(err) => Err(err),
+                };
                 let flush_res = flush_warc_http_response(
                     warc.as_deref_mut(),
                     warc_resp_capture.take(),

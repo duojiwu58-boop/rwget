@@ -372,7 +372,7 @@ where
 
                 match download_url_with_session(
                     client,
-                    options,
+                    &options.for_url(idx),
                     parsed_url,
                     effective_cwd,
                     controls,

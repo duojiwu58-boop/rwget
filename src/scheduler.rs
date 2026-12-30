@@ -199,10 +199,11 @@ pub(crate) async fn run_overlapping<W: Write>(
                 }
             };
             let mut task_session = session.for_task();
+            let task_options = options.for_url(index);
             running.push(async move {
                 download_url_with_session(
                     client,
-                    options,
+                    &task_options,
                     url,
                     cwd,
                     controls,

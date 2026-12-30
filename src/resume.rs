@@ -690,7 +690,7 @@ pub(crate) fn lock_existing_part(path: &Path) -> io::Result<Option<File>> {
         Err(err) => return Err(err),
         Ok(_) => {}
     }
-    let file = fs::OpenOptions::new().write(true).open(path)?;
+    let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
     file.try_lock().map_err(io::Error::from)?;
     // Another writer could have replaced the path between open and try_lock.
     #[cfg(unix)]

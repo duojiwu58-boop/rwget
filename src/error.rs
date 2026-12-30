@@ -131,6 +131,8 @@ pub enum ErrorDetail {
     RangeContinuation,
     /// HTTP non-2xx status code returned by the origin server.
     HttpStatus(u16),
+    /// The complete file does not have the digest requested with `--sha256`.
+    ChecksumMismatch,
     /// Operation cancelled via `CancellationToken`.
     Cancelled,
 }

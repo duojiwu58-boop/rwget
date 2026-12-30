@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod batch;
+pub mod checksum;
 pub mod cli;
 pub mod config;
 pub mod convert;
@@ -152,6 +153,11 @@ where
                         return err.exit_code();
                     }
                 };
+
+            if let Err(err) = checksum::check_batch(&options, &all_urls) {
+                let _ = writeln!(stderr, "{err}");
+                return err.exit_code();
+            }
 
             if all_urls.is_empty() {
                 if options.verbosity != Verbosity::Quiet {
@@ -524,6 +530,7 @@ fn long_opt_takes_separate_value(name: &str) -> bool {
             | "directory-prefix"
             | "max-redirect"
             | "jobs"
+            | "sha256"
             | "header"
             | "user-agent"
             | "referer"
@@ -708,6 +715,7 @@ Download, resume, timestamping, retries, timeouts, pacing, and networking:\n\
        --retry-connrefused         retry even if connection is refused\n\
        --retry-on-http-error=CODES comma-separated HTTP status codes (100-599) to retry\n\
        --jobs=N                    download up to N separate files at once (1-32, default 1)\n\
+       --sha256=HEX                verify the saved file before replacing anything (once per URL)\n\
   -w,  --wait=SECONDS              wait SECONDS between retrievals\n\
        --random-wait               wait from 0.5*WAIT...1.5*WAIT secs between retrievals\n\
   -Q,  --quota=NUMBER              set retrieval quota to NUMBER bytes (0/inf = unlimited)\n\

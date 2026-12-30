@@ -25,12 +25,14 @@ use std::time::SystemTime;
 
 use url::Url;
 
+use crate::checksum::{self, ExpectedSha256};
 use crate::cli::{OutputDocument, RestrictFileNames};
 use crate::config::Options;
 use crate::error::{RwgetError, WgetExitCode};
 use crate::resume::{
     load_resume_state, lock_existing_part, save_resume_state_atomic, ResumeCheckpoint, ResumeState,
 };
+use crate::retry::CancellationToken;
 
 /// Default fallback filename when a URL has an empty path or trailing `/`.
 pub const DEFAULT_INDEX_FILENAME: &str = "index.html";
@@ -1043,6 +1045,20 @@ pub struct StagedFile {
     checkpoint: Option<ResumeCheckpoint>,
 }
 
+async fn verify_handle(
+    handle: &mut Option<File>,
+    expected: Option<ExpectedSha256>,
+    cancel: &CancellationToken,
+) -> Result<(), RwgetError> {
+    let (Some(expected), true) = (expected, handle.is_some()) else {
+        return Ok(());
+    };
+    let file = handle.take().expect("checked above");
+    let (file, verdict) = checksum::verify_open_file(file, expected, cancel).await;
+    *handle = file;
+    verdict
+}
+
 /// Create sensitive files owner-only on Unix, before writing any data.
 pub(crate) fn private_file_options() -> OpenOptions {
     let mut options = OpenOptions::new();
@@ -1141,7 +1157,12 @@ impl StagedFile {
         for attempt in 0..MAX_TEMP_CREATE_ATTEMPTS {
             let name = format!(".rwget.tmp.{pid}.{seq}.{attempt}");
             let temp_path = dir.join(&name);
-            match options.write(true).create_new(true).open(&temp_path) {
+            match options
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+            {
                 Ok(file) => {
                     return Ok(Self {
                         file: Some(file),
@@ -1222,6 +1243,16 @@ impl StagedFile {
             )
         })?;
         Ok(staged)
+    }
+
+    /// Compares the finished content with `expected`; without one this does nothing.
+    pub(crate) async fn verify_sha256(
+        &mut self,
+        expected: Option<ExpectedSha256>,
+        cancel: &CancellationToken,
+    ) -> Result<(), RwgetError> {
+        self.flush_with_mtime(None)?;
+        verify_handle(&mut self.file, expected, cancel).await
     }
 
     /// Returns the on-disk path of the temporary file.
@@ -1607,6 +1638,41 @@ impl PartFile {
             let _ = file.unlock();
             drop(file);
         }
+    }
+
+    /// Compares the finished content with `expected`; without one this does nothing.
+    pub(crate) async fn verify_sha256(
+        &mut self,
+        expected: Option<ExpectedSha256>,
+        cancel: &CancellationToken,
+    ) -> Result<(), RwgetError> {
+        self.flush_partial()?;
+        verify_handle(&mut self.file, expected, cancel).await
+    }
+
+    /// Puts the part and its state back to `before`, discarding what was appended since.
+    ///
+    /// The state is written first: a part longer than its state is trimmed on the next run.
+    pub(crate) fn restore(self, state_path: &Path, before: &ResumeState) -> Result<(), RwgetError> {
+        let result = save_resume_state_atomic(state_path, before);
+        if result.is_err() {
+            let _ = fs::remove_file(state_path);
+        }
+        result?;
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        file.set_len(before.bytes_written)
+            .and_then(|()| file.sync_data())
+            .map_err(|err| {
+                RwgetError::new(
+                    WgetExitCode::FileIoError,
+                    format!(
+                        "rwget: Cannot restore partial file '{}': {err}",
+                        self.part_path.display()
+                    ),
+                )
+            })
     }
 
     /// Flushes, closes the handle, and atomically commits `<target>.rwget.part` onto `target_path`.

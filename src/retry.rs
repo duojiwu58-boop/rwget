@@ -295,7 +295,9 @@ impl RetryPolicy {
                 | ErrorDetail::TransientNetwork
                 | ErrorDetail::RangeContinuation
                 | ErrorDetail::General => true,
-                ErrorDetail::Cancelled | ErrorDetail::HttpStatus(_) => false,
+                ErrorDetail::Cancelled
+                | ErrorDetail::ChecksumMismatch
+                | ErrorDetail::HttpStatus(_) => false,
             },
             WgetExitCode::ServerError => match err.detail() {
                 ErrorDetail::HttpStatus(code) => {
