@@ -12,8 +12,11 @@ use std::time::{Duration, Instant};
 /// Default subprocess execution deadline so stuck children never hang tests.
 pub const DEFAULT_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Proxy, config, and user-directory environment variables cleared for every child process.
+/// Proxy, config, askpass, and user-directory environment variables cleared for every child
+/// process.
 pub const ISOLATED_ENV_VARS: &[&str] = &[
+    "WGET_ASKPASS",
+    "SSH_ASKPASS",
     "HTTP_PROXY",
     "http_proxy",
     "HTTPS_PROXY",
