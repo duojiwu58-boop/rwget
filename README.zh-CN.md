@@ -16,7 +16,7 @@ wget.exe -e https_proxy=socks5h://127.0.0.1:1080 https://example.com/
 
 将 `127.0.0.1:1080` 换成你的 SOCKS5 代理地址。下载 HTTP 网址时，把 `https_proxy` 换成 `http_proxy`。更多示例见[代理配置指南](docs/usage.md#http-socks5-and-socks5h-proxies)。
 
-还可以多文件并行下载、把一个大文件分成多段同时下载、自动校验 SHA-256，以及使用 HTTP/2 和 HTTP/3。这些是 [rwget 的扩展功能](docs/usage.md#parallel-downloads-checksums-and-http-versions)，不指定就不会启用。
+在原版 GNU Wget 之外，rwget 还新增了原版不具备的能力：多文件并行下载（`--jobs`）、单文件多连接分段下载（`--segments`）、落盘前自动校验 SHA-256（`--sha256`），以及 HTTP/2 与 HTTP/3 支持（`--http-version`）。这些 [rwget 扩展功能](docs/usage.md#parallel-downloads-checksums-and-http-versions) 默认全部关闭，不指定时仍保持串行、单连接和 HTTP/1.1。
 
 还可以断点续传、镜像网站和保存 WARC 网页档案。与 GNU Wget 1.20.3 的行为差异见[兼容性清单](docs/compatibility.md)。
 
@@ -98,7 +98,7 @@ wget.exe --warc-file=capture --warc-cdx https://example.com/
 - **续传**　`-c` 下载中断后，保留同目录的 `.rwget.part` 和 `.rwget.state` 文件，重新执行原命令。按 Ctrl+C 会保存已收到的全部数据；进程被强制结束时，最多丢失最近几秒的进度。服务器明确返回不同的资源验证器时，程序会拒绝拼接。
 - **并行与分段**　`--jobs` 只对文件名互不冲突的普通 HTTP(S) 下载生效，`--segments` 需要服务器支持区间请求并返回强 ETag。条件不满足时照常下载，并说明原因。`-c` 续传固定使用单个连接。
 - **校验**　每个网址对应一个 `--sha256`，按顺序填写。摘要不符时退出码为 8，已有文件和备份保持不变。
-- **HTTP 版本**　默认使用 HTTP/1.1。`--http-version=2` 或 `3` 表示必须使用该版本，不会自动降级。HTTP/3 只支持直连 HTTPS，不能与代理一起使用。
+- **HTTP 版本**　默认使用 HTTP/1.1。`--http-version=2` 或 `3` 表示必须使用该版本，不会自动降级。HTTP/3 仅支持直连 HTTPS 的无请求体 GET 与 HEAD，不能与代理一起使用（需保留代理请用 `--http-version=2`，或加 `--no-proxy` 直连）。
 - **代理**　除 SOCKS5 和 SOCKS5H 外，还支持 HTTP 代理。代理握手失败时会停止请求，不会自动改为直连。
 - **FTP 和 FTPS**　支持主动与被动模式、目录列表和时间戳检查。FTP 和 FTPS 不支持 SOCKS 代理。
 - **配置**　可以使用用户目录下的 `.wgetrc` 或程序旁的 `wget.ini`。排查配置问题时，可用 `--no-config --no-proxy` 同时排除配置文件和代理的影响。

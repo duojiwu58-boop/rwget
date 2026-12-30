@@ -16,7 +16,7 @@ wget.exe -e https_proxy=socks5h://127.0.0.1:1080 https://example.com/
 
 Replace `127.0.0.1:1080` with your SOCKS5 proxy address. For an HTTP URL, set `http_proxy` instead of `https_proxy`. See the [proxy guide](docs/usage.md#http-socks5-and-socks5h-proxies) for configuration examples.
 
-It can also download several files at once, split one large file across connections, verify SHA-256 digests, and use HTTP/2 or HTTP/3. These are [rwget extensions](docs/usage.md#parallel-downloads-checksums-and-http-versions) and stay off unless you ask for them.
+Beyond GNU Wget, rwget adds features that original Wget does not have: multi-file parallel downloads (`--jobs`), single-file segmented downloads (`--segments`), automatic pre-commit SHA-256 verification (`--sha256`), and HTTP/2 & HTTP/3 support (`--http-version`). These [rwget extensions](docs/usage.md#parallel-downloads-checksums-and-http-versions) stay off unless you ask for them, keeping default runs sequential, single-stream, and HTTP/1.1.
 
 The downloader also supports resumable downloads, website mirroring, and WARC archives. The `--version` output identifies rwget, the operating system, and the CPU architecture.
 

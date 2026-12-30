@@ -1,6 +1,6 @@
 # `rwget` 与 C 版 Wget 1.20.3（`patched-socks5h`）基线及兼容矩阵
 
-`rwget` 是用 **Rust 重写的 Wget**，为 HTTP 和 HTTPS 下载提供**原生 SOCKS5 代理支持**。Windows 的 `wget.exe` 和 Linux 的 `wget` 都支持 `socks5://`（本机解析目标域名）和 `socks5h://`（代理解析目标域名）。[查看命令示例](../README.zh-CN.md)。
+`rwget` 是用 **Rust 重写的 Wget**，在兼容 GNU Wget 1.20.3 的基础上，新增了原版不具备的**原生 SOCKS5/SOCKS5H 代理**、**多文件并行下载（`--jobs`）**、**单文件多连接分段（`--segments`）**、**落盘前 SHA-256 校验（`--sha256`）**与 **HTTP/2 / HTTP/3（`--http-version`）**能力。Windows 的 `wget.exe` 和 Linux 的 `wget` 都支持 `socks5://`（本机解析目标域名）和 `socks5h://`（代理解析目标域名）。[查看命令示例](../README.zh-CN.md)。
 
 本文档记录 `rwget` 的独立行为基线与命令行/配置/补丁兼容清单。参考基线取自只读维护分支 `wget-1.20.3`（Windows x64 MinGW-w64 构建），`rwget` 在构建和运行时不依赖、不调用、不链接旧版二进制或代码。
 
@@ -418,16 +418,16 @@ M0b 通过隔离临时目录副本（拷贝 `RWGET_REFERENCE` 至临时 `bin\wge
 | 静态 PSL Cookie 校验 | `+psl` | `Set-Cookie` 域 | 拒绝为公共后缀设置 Cookie，不依赖外部 `libpsl` DLL | M5 | `tests/web.rs` | 已实现 (M5)；内置纯 Rust `psl` crate（Mozilla PSL），拒绝 ICANN 与 Private 公共后缀（`com`/`co.uk`/`com.cn`/`org`/`net`/`github.io` 等），零原生 DLL 依赖 |
 | 独立单文件双名称交付 | `wget.exe`, `wget-socks5h.exe` | Windows x64 构建产物 | 两个内容同哈希 EXE，仅依赖目标 Windows 自带系统 DLL，无额外 MinGW/OpenSSL 运行时 DLL | M6 | `scripts/package.ps1`, `scripts/verify.ps1` | 已实现 (M6)；`dist\wget.exe` 与 `dist\wget-socks5h.exe` 逐字节同哈希，PE32+ 仅导入 12 个 Windows OS 系统 DLL，经剥离开发工具 `PATH` 的独立沙箱与含中文和空格路径干净副本验收通过 |
 
-### 2.14 rwget 扩展选项（GNU Wget 无对应选项）
+### 2.14 rwget 扩展选项（原版 GNU Wget 不具备的能力）
 
-这些选项不计入上文的 151 个。不指定时，下载仍为串行、单连接、HTTP/1.1。用法和限制见 [usage.md](usage.md#parallel-downloads-checksums-and-http-versions)。
+这些选项属于 `rwget` 在原版 GNU Wget 1.20.3 之外新增的扩展功能，不计入上文的 151 个兼容选项。默认全部关闭；不指定时，下载仍保持串行、单连接、HTTP/1.1。详细用法和限制见 [usage.md](usage.md#parallel-downloads-checksums-and-http-versions)。
 
 | 选项 | 输入 | 默认 | 自动化用例 | 行为与状态 |
 | --- | --- | --- | --- | --- |
-| `--jobs` | 1 至 32 | `1` | `tests/parallel.rs` | 已实现；配置键 `jobs`。只并行文件名互不冲突的普通 HTTP(S) GET，其余批次串行并提示一次原因。共用 Cookie、HSTS、`--limit-rate` 总额和 32 个在途请求上限 |
-| `--segments` | 1 至 16 | `1` | `tests/segments.rs` | 已实现；配置键 `segments`。要求强 `ETag` 与精确区间，文件不小于 8 MiB，每段不小于 1 MiB。不满足时退回单连接；版本或区间矛盾退出 `8`，旧文件不变。段内断流从已接收位置继续，不支持跨进程恢复 |
-| `--sha256` | 64 位十六进制 | 无 | `tests/checksum.rs` | 已实现；仅命令行，逐个对应 URL。提交前校验，覆盖新建、续传、已完整和跳过的文件，含 FTP 与经 HTTP 代理的 FTP。不符退出 `8` 且不重试，数量不符或无法校验的组合退出 `2` |
-| `--http-version` | `1.1`、`auto`、`2`、`3` | `1.1` | `tests/http2.rs`, `tests/http3.rs` | 已实现；配置键 `http_version`。`2` 和 `3` 不降级，协议不可用退出 `7`。HTTP/3 仅限直连 HTTPS 的 GET 与 HEAD，需要默认编译特性 `http3` |
+| `--jobs` | 1 至 32 | `1` | `tests/parallel.rs` | 已实现；配置键 `jobs`。只并行文件名互不冲突、无请求体的普通 HTTP(S) GET，其余批次串行并提示一次原因。共用 Cookie、HSTS、`--limit-rate` 总额和 32 个在途请求上限 |
+| `--segments` | 1 至 16 | `1` | `tests/segments.rs` | 已实现；配置键 `segments`。仅限无请求体的普通 HTTP(S) GET，要求强 `ETag` 与精确区间，文件不小于 8 MiB，每段不小于 1 MiB。不满足时退回单连接并提示一次原因；版本或区间矛盾退出 `8`，旧文件不变。段内断流从已接收位置继续，不支持跨进程恢复 |
+| `--sha256` | 64 位十六进制 | 无 | `tests/checksum.rs` | 已实现；仅命令行，逐个对应 URL。提交前校验，覆盖新建、续传、已完整和跳过的文件，含 FTP 与经 HTTP 代理的 FTP。不符退出 `8` 且不重试，既有目标与 `-c` 续传进度逐字节保留；数量不符或无法校验的组合退出 `2` |
+| `--http-version` | `1.1`、`auto`、`2`、`3` | `1.1` | `tests/http2.rs`, `tests/http3.rs` | 已实现；配置键 `http_version`。`2` 和 `3` 不降级，协议不可用退出 `7`。HTTP/3 仅限直连 HTTPS 的无请求体 GET 与 HEAD，经代理时在解析域名前退出 `7` 并提示改用 `--http-version=2`（保留代理）或 `--no-proxy`（直连），需要默认编译特性 `http3` |
 
 - 以上选项的格式错误和静态冲突统一退出 `2`，与 GNU Wget 风格冲突（如 `-N -nc` 退出 `1`）不同。
 - 强制 `--http-version=2` 时，服务器收到数据后直接断开与网络故障无法区分，因此退出 `4` 并按 `-t` 重试。
