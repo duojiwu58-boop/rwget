@@ -187,7 +187,7 @@ M0b 通过隔离临时目录副本（拷贝 `RWGET_REFERENCE` 至临时 `bin\wge
 
 ## 2. 选项与补丁行为兼容矩阵
 
-下表覆盖 `dist\wget.exe --no-config --help` 的全部 12 个分类（共 151 个命令行选项），并单列维护分支补丁、配置文件查找及 Windows 交付行为。
+下表覆盖 `dist\wget.exe --no-config --help` 的全部 12 个分类（共 151 个命令行选项），并单列维护分支补丁、配置文件查找、Windows 交付行为及 rwget 扩展选项。
 
 ### 2.1 Startup（启动）
 
@@ -417,3 +417,18 @@ M0b 通过隔离临时目录副本（拷贝 `RWGET_REFERENCE` 至临时 `bin\wge
 | 静态 IRI / IDN 支持 | `+iri` | Unicode 域名/路径 | 域名按 IDNA 转 Punycode 供 DNS/TLS/代理使用，路径按编码规范处理 | M5 | `tests/web.rs` | 已实现 (M5)；UTS #46 Punycode 供 SOCKS5H（`ATYP=0x03`）/TLS SAN/`no_proxy` 使用，传输层 UTF-8 百分号编码，落盘解码 Unicode 文件名 |
 | 静态 PSL Cookie 校验 | `+psl` | `Set-Cookie` 域 | 拒绝为公共后缀设置 Cookie，不依赖外部 `libpsl` DLL | M5 | `tests/web.rs` | 已实现 (M5)；内置纯 Rust `psl` crate（Mozilla PSL），拒绝 ICANN 与 Private 公共后缀（`com`/`co.uk`/`com.cn`/`org`/`net`/`github.io` 等），零原生 DLL 依赖 |
 | 独立单文件双名称交付 | `wget.exe`, `wget-socks5h.exe` | Windows x64 构建产物 | 两个内容同哈希 EXE，仅依赖目标 Windows 自带系统 DLL，无额外 MinGW/OpenSSL 运行时 DLL | M6 | `scripts/package.ps1`, `scripts/verify.ps1` | 已实现 (M6)；`dist\wget.exe` 与 `dist\wget-socks5h.exe` 逐字节同哈希，PE32+ 仅导入 12 个 Windows OS 系统 DLL，经剥离开发工具 `PATH` 的独立沙箱与含中文和空格路径干净副本验收通过 |
+
+### 2.14 rwget 扩展选项（GNU Wget 无对应选项）
+
+这些选项不计入上文的 151 个。不指定时，下载仍为串行、单连接、HTTP/1.1。用法和限制见 [usage.md](usage.md#parallel-downloads-checksums-and-http-versions)。
+
+| 选项 | 输入 | 默认 | 自动化用例 | 行为与状态 |
+| --- | --- | --- | --- | --- |
+| `--jobs` | 1 至 32 | `1` | `tests/parallel.rs` | 已实现；配置键 `jobs`。只并行文件名互不冲突的普通 HTTP(S) GET，其余批次串行并提示一次原因。共用 Cookie、HSTS、`--limit-rate` 总额和 32 个在途请求上限 |
+| `--segments` | 1 至 16 | `1` | `tests/segments.rs` | 已实现；配置键 `segments`。要求强 `ETag` 与精确区间，文件不小于 8 MiB，每段不小于 1 MiB。不满足时退回单连接；版本或区间矛盾退出 `8`，旧文件不变。段内断流从已接收位置继续，不支持跨进程恢复 |
+| `--sha256` | 64 位十六进制 | 无 | `tests/checksum.rs` | 已实现；仅命令行，逐个对应 URL。提交前校验，覆盖新建、续传、已完整和跳过的文件，含 FTP 与经 HTTP 代理的 FTP。不符退出 `8` 且不重试，数量不符或无法校验的组合退出 `2` |
+| `--http-version` | `1.1`、`auto`、`2`、`3` | `1.1` | `tests/http2.rs`, `tests/http3.rs` | 已实现；配置键 `http_version`。`2` 和 `3` 不降级，协议不可用退出 `7`。HTTP/3 仅限直连 HTTPS 的 GET 与 HEAD，需要默认编译特性 `http3` |
+
+- 以上选项的格式错误和静态冲突统一退出 `2`，与 GNU Wget 风格冲突（如 `-N -nc` 退出 `1`）不同。
+- 强制 `--http-version=2` 时，服务器收到数据后直接断开与网络故障无法区分，因此退出 `4` 并按 `-t` 重试。
+- 自动化用例目前在 Windows x86_64 GNU 上通过。Linux x86_64 与 ARM64 以持续集成的运行结果为准。

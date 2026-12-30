@@ -106,6 +106,8 @@ struct ClaimedNames {
     files: HashSet<PathBuf>,
     /// Names for which `NAME.1`, `NAME.2`, ... may be created as well.
     numbered: HashSet<PathBuf>,
+    /// `NAME` of every claimed file called `NAME.<digits>`.
+    bases: HashSet<PathBuf>,
 }
 
 impl ClaimedNames {
@@ -130,14 +132,19 @@ impl ClaimedNames {
             paths.push(comparable_path(&sidecar_state_path(&target)));
         }
         if may_be_numbered {
+            if self.bases.contains(&paths[0]) {
+                return false;
+            }
             self.numbered.insert(paths[0].clone());
         }
-        paths.into_iter().all(|path| self.files.insert(path))
-            && !self
-                .files
-                .iter()
-                .filter_map(|path| without_number(path))
-                .any(|base| self.numbered.contains(&base))
+        paths.into_iter().all(|path| {
+            let base = without_number(&path);
+            let is_free = base
+                .as_ref()
+                .is_none_or(|base| !self.numbered.contains(base));
+            self.bases.extend(base);
+            is_free && self.files.insert(path)
+        })
     }
 
     fn has_file_used_as_directory(&self) -> bool {
@@ -302,6 +309,7 @@ mod tests {
         let flat = Options::default;
         assert!(overlaps(flat(), &["http://h/pkg-1.2", "http://h/pkg-1.3"]));
         assert!(!overlaps(flat(), &["http://h/a", "http://h/a.1"]));
+        assert!(!overlaps(flat(), &["http://h/a.1", "http://h/a"]));
         assert!(!overlaps(flat(), &["http://h/a.1.7", "http://h/a.1"]));
         assert!(!overlaps(flat(), &["http://h/a", "http://other/a"]));
         assert_eq!(

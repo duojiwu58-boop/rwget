@@ -264,26 +264,32 @@ mod with_http3 {
             let reply = GatedReply::ranged(req, &served, ETAG);
             match req.range() {
                 Some((0, Some(0))) | None => reply,
-                _ => reply.with_gate("8"),
+                _ => reply.with_gate("16"),
             }
         });
         let sandbox = Sandbox::new("http3-segments");
         let good = format!("--sha256={}", sha256_hex(&body));
         let bad = format!("--sha256={}", "0".repeat(64));
         let args = [
-            "--jobs=2",
+            "--jobs=4",
             "--segments=4",
             &good,
             &bad,
+            &good,
+            &good,
             &server.url("/a"),
             &server.url("/b"),
+            &server.url("/c"),
+            &server.url("/d"),
         ];
         let result = run(&sandbox, &ca, &args, &[]);
         assert_eq!(result.exit_code, Some(8), "{}", result.sanitized_stderr);
         assert!(result.sanitized_stderr.contains("mismatch for URL 2"));
-        assert_eq!(result.work_files, ["a"]);
-        assert!(fs::read(sandbox.work_dir().join("a")).unwrap() == *body);
-        assert_eq!(server.observed.peak(), 8);
+        assert_eq!(result.work_files, ["a", "c", "d"]);
+        for name in result.work_files {
+            assert!(fs::read(sandbox.work_dir().join(name)).unwrap() == *body);
+        }
+        assert_eq!(server.observed.peak(), 16);
         assert_eq!(server.connections(), 1);
     }
 }

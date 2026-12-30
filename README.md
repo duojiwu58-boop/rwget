@@ -16,6 +16,8 @@ wget.exe -e https_proxy=socks5h://127.0.0.1:1080 https://example.com/
 
 Replace `127.0.0.1:1080` with your SOCKS5 proxy address. For an HTTP URL, set `http_proxy` instead of `https_proxy`. See the [proxy guide](docs/usage.md#http-socks5-and-socks5h-proxies) for configuration examples.
 
+It can also download several files at once, split one large file across connections, verify SHA-256 digests, and use HTTP/2 or HTTP/3. These are [rwget extensions](docs/usage.md#parallel-downloads-checksums-and-http-versions) and stay off unless you ask for them.
+
 The downloader also supports resumable downloads, website mirroring, and WARC archives. The `--version` output identifies rwget, the operating system, and the CPU architecture.
 
 ## Quick start
@@ -71,6 +73,12 @@ wget.exe -c -t 5 -T 30 https://example.com/archive.zip
 # Read one URL per line and save the files under downloads
 wget.exe -i urls.txt -P downloads
 
+# Download up to four files at once
+wget.exe --jobs=4 -i urls.txt -P downloads
+
+# Fetch one large file over four connections and check it before saving
+wget.exe --segments=4 --sha256=<64 hex digits> https://example.com/archive.zip
+
 # Mirror two levels of a documentation tree and rewrite links for offline use
 wget.exe -r -l 2 -p -k -np -E https://example.com/docs/
 
@@ -94,7 +102,10 @@ wget.exe --warc-file=capture --warc-cdx https://example.com/
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo test --locked --no-default-features
 ```
+
+The second test run covers a build without the default `http3` feature.
 
 On Linux, run `python3 scripts/verify-linux.py` after the release build. On Windows, run the following from PowerShell.
 

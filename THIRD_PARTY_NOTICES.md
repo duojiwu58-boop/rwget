@@ -2,12 +2,12 @@
 
 This file documents all third-party Rust crates locked in `Cargo.lock` for `rwget 0.1.0`, generated directly from `cargo metadata --locked --format-version 1` and partitioned against target `x86_64-pc-windows-gnu`.
 
-- **Total locked third-party crates in `Cargo.lock`**: 194
-- **Active `x86_64-pc-windows-gnu` runtime & build dependencies of `wget.exe`**: 157
+- **Total locked third-party crates in `Cargo.lock`**: 202
+- **Active `x86_64-pc-windows-gnu` runtime & build dependencies of `wget.exe`**: 165
 - **Active `x86_64-pc-windows-gnu` dev-only test dependencies** (NOT compiled or linked into `dist\wget.exe` or `dist\wget-socks5h.exe`): 4
 - **Other-target-only locked crates** (present in `Cargo.lock` for Cargo multi-target resolution, e.g., Unix, macOS, WASI, or non-x86_64 Windows `cfg` targets; NOT compiled on `x86_64-pc-windows-gnu`): 33
 
-The tables below use Windows as the reference target. The Linux x86_64 and ARM64 GNU targets share the same normal and build dependency set. Linux uses `openssl-probe` for certificate discovery in place of the Windows `schannel` backend, and `signal-hook` (with `signal-hook-registry` and `errno`) for termination signals. See section 6 for their licenses. Run `cargo tree --locked --target x86_64-unknown-linux-gnu -e normal,build` or substitute `aarch64-unknown-linux-gnu` to inspect the resolved graph.
+The tables below use Windows as the reference target. The Linux x86_64 and ARM64 GNU targets share the same normal and build dependency set, except for `cpufeatures 0.3.2`, which only x86_64 uses. Linux uses `openssl-probe` for certificate discovery in place of the Windows `schannel` backend, and `signal-hook` (with `signal-hook-registry` and `errno`) for termination signals. See section 6 for their licenses. Run `cargo tree --locked --target x86_64-unknown-linux-gnu -e normal,build` or substitute `aarch64-unknown-linux-gnu` to inspect the resolved graph.
 
 ## 1. Special Data, Cryptography & Platform Notices
 
@@ -28,10 +28,10 @@ The [MIT license](LICENSE) covers the rwget project. Each dependency and data se
 
 | SPDX License Expression | Windows x64 Runtime/Build | Windows x64 Dev-Only | Other-Target Locked | Total |
 | --- | ---: | ---: | ---: | ---: |
-| `MIT OR Apache-2.0` | 82 | 2 | 30 | 114 |
-| `MIT` | 26 | 1 | 1 | 28 |
+| `MIT OR Apache-2.0` | 83 | 2 | 30 | 115 |
+| `MIT` | 29 | 1 | 1 | 31 |
 | `Unicode-3.0` | 18 | 0 | 0 | 18 |
-| `Apache-2.0 OR MIT` | 8 | 1 | 0 | 9 |
+| `Apache-2.0 OR MIT` | 11 | 1 | 0 | 12 |
 | `MIT/Apache-2.0` | 7 | 0 | 0 | 7 |
 | `Apache-2.0 OR ISC OR MIT` | 3 | 0 | 0 | 3 |
 | `ISC` | 2 | 0 | 0 | 2 |
@@ -39,6 +39,7 @@ The [MIT license](LICENSE) covers the rwget project. Each dependency and data se
 | `(MIT OR Apache-2.0) AND Unicode-3.0` | 1 | 0 | 0 | 1 |
 | `0BSD OR MIT OR Apache-2.0` | 1 | 0 | 0 | 1 |
 | `Apache-2.0` | 1 | 0 | 0 | 1 |
+| `Apache-2.0 / MIT` | 1 | 0 | 0 | 1 |
 | `Apache-2.0 AND ISC` | 1 | 0 | 0 | 1 |
 | `Apache-2.0 OR BSL-1.0` | 1 | 0 | 0 | 1 |
 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | 0 | 0 | 1 | 1 |
@@ -48,7 +49,7 @@ The [MIT license](LICENSE) covers the rwget project. Each dependency and data se
 | `MIT OR Zlib OR Apache-2.0` | 1 | 0 | 0 | 1 |
 | `Zlib OR Apache-2.0 OR MIT` | 1 | 0 | 0 | 1 |
 
-## 4. Runtime & Build Dependencies of `wget.exe` (`x86_64-pc-windows-gnu`, 157 crates)
+## 4. Runtime & Build Dependencies of `wget.exe` (`x86_64-pc-windows-gnu`, 165 crates)
 
 These crates are resolved for normal or build-script/proc-macro edges of `rwget` on `x86_64-pc-windows-gnu` when building `dist\wget.exe` and `dist\wget-socks5h.exe`.
 
@@ -67,8 +68,8 @@ These crates are resolved for normal or build-script/proc-macro edges of `rwget`
 | `block-buffer` | `0.10.4` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils | RustCrypto Developers |
 | `bytes` | `1.12.2` | `MIT` | https://github.com/tokio-rs/bytes | Carl Lerche, Sean McArthur |
 | `cc` | `1.16.0` | `MIT OR Apache-2.0` | https://github.com/rust-lang/cc-rs | *(see repository)* |
-| `cfg_aliases` | `0.2.2` | `MIT` | https://github.com/katharostech/cfg_aliases | Zicklag |
 | `cfg-if` | `1.0.5` | `MIT OR Apache-2.0` | https://github.com/rust-lang/cfg-if | Alex Crichton |
+| `cfg_aliases` | `0.2.2` | `MIT` | https://github.com/katharostech/cfg_aliases | Zicklag |
 | `chacha20` | `0.10.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/stream-ciphers | RustCrypto Developers |
 | `cpufeatures` | `0.2.17` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils | RustCrypto Developers |
 | `cpufeatures` | `0.3.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils | RustCrypto Developers |
@@ -79,8 +80,11 @@ These crates are resolved for normal or build-script/proc-macro edges of `rwget`
 | `deranged` | `0.5.9` | `MIT OR Apache-2.0` | https://github.com/jhpratt/deranged | Jacob Pratt |
 | `digest` | `0.10.7` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits | RustCrypto Developers |
 | `displaydoc` | `0.2.7` | `MIT OR Apache-2.0` | https://github.com/yaahc/displaydoc | Jane Lusby |
+| `equivalent` | `1.0.2` | `Apache-2.0 OR MIT` | https://github.com/indexmap-rs/equivalent | *(see repository)* |
+| `fastrand` | `2.5.0` | `Apache-2.0 OR MIT` | https://github.com/smol-rs/fastrand | Stjepan Glavina |
 | `find-msvc-tools` | `0.1.18` | `MIT OR Apache-2.0` | https://github.com/rust-lang/cc-rs | *(see repository)* |
 | `flate2` | `1.2.0` | `MIT OR Apache-2.0` | https://github.com/rust-lang/flate2-rs | Alex Crichton, Josh Triplett |
+| `fnv` | `1.0.7` | `Apache-2.0 / MIT` | https://github.com/servo/rust-fnv | Alex Crichton |
 | `form_urlencoded` | `1.2.3` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url | The rust-url developers |
 | `futures-channel` | `0.3.34` | `MIT OR Apache-2.0` | https://github.com/rust-lang/futures-rs | *(see repository)* |
 | `futures-core` | `0.3.34` | `MIT OR Apache-2.0` | https://github.com/rust-lang/futures-rs | *(see repository)* |
@@ -92,6 +96,10 @@ These crates are resolved for normal or build-script/proc-macro edges of `rwget`
 | `generic-array` | `0.14.7` | `MIT` | https://github.com/fizyk20/generic-array.git | Bartłomiej Kamiński, Aaron Trent |
 | `getrandom` | `0.2.17` | `MIT OR Apache-2.0` | https://github.com/rust-random/getrandom | The Rand Project Developers |
 | `getrandom` | `0.4.4` | `MIT OR Apache-2.0` | https://github.com/rust-random/getrandom | The Rand Project Developers |
+| `h2` | `0.4.19` | `MIT` | https://github.com/hyperium/h2 | Carl Lerche, Sean McArthur |
+| `h3` | `0.0.9` | `MIT` | https://github.com/hyperium/h3 | Sean McArthur, Jean-Christophe BEGUE |
+| `h3-quinn` | `0.0.12` | `MIT` | https://github.com/hyperium/h3 | Jean-Christophe BEGUE |
+| `hashbrown` | `0.17.2` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown | *(see repository)* |
 | `http` | `1.6.0` | `MIT OR Apache-2.0` | https://github.com/hyperium/http | Alex Crichton, Carl Lerche, Sean McArthur |
 | `http-body` | `1.1.0` | `MIT` | https://github.com/hyperium/http-body | Carl Lerche, Lucio Franco, Sean McArthur |
 | `http-body-util` | `0.1.5` | `MIT` | https://github.com/hyperium/http-body | Carl Lerche, Lucio Franco, Sean McArthur |
@@ -109,6 +117,7 @@ These crates are resolved for normal or build-script/proc-macro edges of `rwget`
 | `icu_provider` | `2.4.0` | `Unicode-3.0` | https://github.com/unicode-org/icu4x | The ICU4X Project Developers |
 | `idna` | `1.1.0` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url/ | The rust-url developers |
 | `idna_adapter` | `1.2.2` | `Apache-2.0 OR MIT` | https://github.com/hsivonen/idna_adapter | The rust-url developers |
+| `indexmap` | `2.14.2` | `Apache-2.0 OR MIT` | https://github.com/indexmap-rs/indexmap | *(see repository)* |
 | `ipnet` | `2.12.3` | `MIT OR Apache-2.0` | https://github.com/krisprice/ipnet | Kris Price |
 | `itoa` | `1.0.19` | `MIT OR Apache-2.0` | https://github.com/dtolnay/itoa | David Tolnay |
 | `lazy_static` | `1.5.1` | `MIT OR Apache-2.0` | https://github.com/rust-lang-nursery/lazy-static.rs | Marvin Löbel |
@@ -194,8 +203,8 @@ These crates are resolved for normal or build-script/proc-macro edges of `rwget`
 | `unicode-ident` | `1.0.27` | `(MIT OR Apache-2.0) AND Unicode-3.0` | https://github.com/dtolnay/unicode-ident | David Tolnay |
 | `untrusted` | `0.9.0` | `ISC` | https://github.com/briansmith/untrusted | Brian Smith |
 | `url` | `2.5.9` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url | The rust-url developers |
-| `utf_types` | `1.0.0` | `Apache-2.0 OR MIT` | https://github.com/hsivonen/utf_types | Henri Sivonen |
 | `utf8_iter` | `1.1.0` | `Apache-2.0 OR MIT` | https://github.com/hsivonen/utf8_iter | Henri Sivonen |
+| `utf_types` | `1.0.0` | `Apache-2.0 OR MIT` | https://github.com/hsivonen/utf_types | Henri Sivonen |
 | `version_check` | `0.9.5` | `MIT/Apache-2.0` | https://github.com/SergioBenitez/version_check | Sergio Benitez |
 | `want` | `0.3.2` | `MIT` | https://github.com/seanmonstar/want | Sean McArthur |
 | `windows-link` | `0.101.0` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs | *(see repository)* |

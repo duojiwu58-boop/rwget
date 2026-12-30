@@ -255,6 +255,37 @@ fn contradictory_answers_fail_without_touching_the_old_file() {
 }
 
 #[test]
+fn jobs_and_segments_together_stay_within_the_request_limit() {
+    const FILE: usize = 8 * 1024 * 1024;
+    let body = payload(FILE);
+    let served = Arc::clone(&body);
+    let server = GatedHttpServer::start(move |req| {
+        let reply = GatedReply::ranged(req, &served, ETAG);
+        if is_probe(req) {
+            reply
+        } else {
+            reply.with_gate("segments")
+        }
+    });
+    let sandbox = Sandbox::new("segments-limit");
+    let targets: Vec<String> = (0..8).map(|n| server.url(&format!("/{n}"))).collect();
+    let mut args = vec!["-q", "--jobs=8", "--segments=8"];
+    args.extend(targets.iter().map(String::as_str));
+    thread::scope(|scope| {
+        let running = scope.spawn(|| run(&sandbox, &args));
+        assert!(server.wait_for_active(32));
+        thread::sleep(std::time::Duration::from_millis(200));
+        server.release_all();
+        assert_ok(&running.join().unwrap());
+    });
+    assert_eq!(server.peak(), 32);
+    assert_eq!(segments(&server).len(), 64);
+    for n in 0..8 {
+        assert!(fs::read(sandbox.work_dir().join(n.to_string())).unwrap() == *body);
+    }
+}
+
+#[test]
 fn exhausted_segment_retries_are_final() {
     let body = payload(SIZE);
     let attempts = Arc::new(AtomicUsize::new(0));

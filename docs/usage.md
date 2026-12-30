@@ -173,6 +173,42 @@ dist\wget.exe --no-proxy https://example.com/file.zip
 .\dist\wget.exe -c -t 5 -T 30 --limit-rate=500k -O large.bin https://example.com/large.bin
 ```
 
+### Parallel Downloads, Checksums, and HTTP Versions
+
+These options are rwget extensions. GNU Wget has no equivalent, and without them downloads stay sequential, single-stream, and HTTP/1.1. Except for `--sha256`, each can also be set in a configuration file as `jobs`, `segments`, or `http_version`.
+
+```powershell
+# Up to four separate files at once
+.\dist\wget.exe --jobs=4 -i urls.txt -P downloads
+
+# One large file as four ranges, checked before it replaces an existing copy
+.\dist\wget.exe --segments=4 --sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad -O release.zip https://example.com/release.zip
+
+# Two URLs with their digests in the same order
+.\dist\wget.exe --jobs=2 --sha256=<digest of a.zip> --sha256=<digest of b.zip> https://example.com/a.zip https://example.com/b.zip
+
+# Let HTTPS servers choose HTTP/2, or insist on HTTP/3; -S shows the version in use
+.\dist\wget.exe --http-version=auto -S https://example.com/file.zip
+.\dist\wget.exe --http-version=3 -S https://example.com/file.zip
+```
+
+| Option | Values | Notes |
+| --- | --- | --- |
+| `--jobs=N` | 1 to 32 | Starts downloads in input order. Log lines carry the URL number, such as `[2]`. |
+| `--segments=N` | 1 to 16 | Applies to files of at least 8 MiB, with at least 1 MiB per segment. |
+| `--sha256=HEX` | 64 hexadecimal digits | Once per URL, in input order (command line first, then `-i`). |
+| `--http-version=V` | `1.1`, `auto`, `2`, `3` | `2` and `3` are mandatory: rwget fails instead of using another version. |
+
+**`--jobs`** overlaps plain HTTP and HTTPS downloads. A batch stays sequential, with one message saying why, when its outputs could affect each other: `-O`, recursion, link conversion, `--delete-after`, WARC, `--wait`, `--quota`, methods other than GET, FTP URLs, names taken from server responses (`-E`, `--content-disposition`, `--trust-server-names`), or URLs that would save to the same or related names. A running download only sees cookies from downloads that have already answered, so keep a login step in a separate command. `--limit-rate` applies to all transfers together, and at most 32 requests are in progress across all jobs and segments.
+
+**`--segments`** first requests one byte. If the server answers with exact ranges and a strong `ETag`, the file is fetched in parallel; otherwise it is downloaded once as usual. Bytes of different versions are never combined: a change during the download exits `8` and keeps the old file. A broken segment continues from its last byte, but nothing is kept after the program ends. `-c`, `-N`, `--compression`, `--ignore-length`, `--save-headers`, `--content-on-error`, `--start-pos`, WARC, and recursion use one connection.
+
+**`--sha256`** checks the complete saved content, after decompression and including any resumed part, before backups are rotated or a file is replaced. A mismatch exits `8`, is not retried, and leaves earlier files and `-c` progress untouched. Files skipped by `-nc` or `-N` are checked too. Options that leave no complete file to check, such as `-O -`, `--spider`, `-r`, or `--delete-after`, exit `2`. Get digests from a source you trust: a digest from the download server itself only detects damaged transfers.
+
+**`--http-version`** `auto` and `2` use HTTP/2 over TLS, also through HTTP and SOCKS proxies. `auto` stays with HTTP/1.1 for options that need it (`--no-http-keep-alive`, `--warc-file`, connection headers). With `2`, a refusal by the server exits `7` without a retry; a server that simply disconnects cannot be told apart from a network problem, so that exits `4` after the usual retries. `3` needs a direct HTTPS connection over UDP and GET or HEAD. Through a proxy it exits `7` before resolving the name, and without an answer it gives up after `--connect-timeout`, or 20 seconds per address by default. `auto` never tries HTTP/3.
+
+HTTP/3 is part of the default `http3` build feature. A build with `--no-default-features` exits `7` for `--http-version=3`.
+
 ### Cookies, Batch Input, POST, Compression, and Custom CA
 
 ```powershell
@@ -180,7 +216,7 @@ dist\wget.exe --no-proxy https://example.com/file.zip
 .\dist\wget.exe --save-cookies=cookies.txt --keep-session-cookies https://example.com/login
 .\dist\wget.exe --load-cookies=cookies.txt https://example.com/protected/file.bin
 
-# Sequential batch download from a file or stdin
+# Batch download from a file or stdin (sequential unless --jobs is given)
 .\dist\wget.exe -i urls.txt -P downloads
 Get-Content urls.txt | .\dist\wget.exe -i - -P downloads
 
@@ -218,7 +254,8 @@ The shared Rust implementation provides the following features on Windows and Li
 - **CLI & Config**: Ordered GNU-Wget-compatible argument parsing, `--config`/`--no-config`/`-e`, `SYSTEM_WGETRC`/`WGETRC`/`$HOME\.wgetrc`/`<exe_dir>\wget.ini`, per-hop proxy routing, `no_proxy`, and secret redaction across logs/errors/WARC (including bundled `-qe` clusters and URL passwords containing spaces).
 - **Core Download & Output**: Redirect chains with `--max-redirect` and cross-origin credential stripping, Windows-safe naming & reserved device-name protection, atomic file commits, `-O`, `-O -`, `-P`, `-nc`, `--spider`, `-q`/`-v`/`-nv`, `--header`, `-U`, and `--referer`.
 - **Resume, Retries & Limits**: Safe `-c` resume (`Range` + RFC 9110 `If-Range`, sidecar `.rwget.part`/`.rwget.state`, strict `206`/`200`/`416` validation with pre-write `ETag`/`Last-Modified` conflict rejection, `-N -c` `HEAD` splicing protection), `-t`, `--waitretry`, `--retry-connrefused`, `--retry-on-http-error`, `-T`/`--dns-timeout`/`--connect-timeout`/`--read-timeout`, and `--limit-rate`.
-- **Web & Batch Features**: Session & Netscape cookies with static Mozilla PSL rejection, UTS #46 IDNA / Unicode paths, HSTS cache & upgrades, origin Basic & Digest (MD5/SHA-256) auth isolated from proxy credentials, `--post-data`/`--post-file`, `--compression`, and `-i` sequential batch downloads.
+- **Web & Batch Features**: Session & Netscape cookies with static Mozilla PSL rejection, UTS #46 IDNA / Unicode paths, HSTS cache & upgrades, origin Basic & Digest (MD5/SHA-256) auth isolated from proxy credentials, `--post-data`/`--post-file`, `--compression`, and `-i` batch downloads.
+- **rwget Extensions**: `--jobs`, `--segments`, `--sha256`, and `--http-version` with HTTP/2 and HTTP/3, all off by default. See [Parallel Downloads, Checksums, and HTTP Versions](#parallel-downloads-checksums-and-http-versions).
 - **Windows packaging**: Reproducible `scripts/package.ps1` and offline `scripts/verify.ps1` producing identical `wget.exe` and `wget-socks5h.exe` with Windows system DLLs only.
 - **FTP / FTPS**: Async FTP/FTPS (`PASV`/`EPSV`/`PORT`/`EPRT`, Unix/ISO/DOS listing & safe HTML index, `--no-remove-listing`, globbing/`--no-glob`/`--ignore-case`/`--retr-symlinks`/`--preserve-permissions`, `-N`/`-m` timestamping via UTC `LIST` + RFC 3659 `MDTM` & `--use-server-timestamps`, safe `-c` resume with `SIZE`/`MDTM`/over-delivery checks, explicit & implicit FTPS with `PBSZ`/`PROT P/C` & `--ftps-resume-ssl`, HTTP forward proxy with `-N`/WARC/headers, and strict exit-8 rejection of SOCKS5/5H proxies across direct, glob, recursive `LIST`, and `--follow-ftp`).
 - **Recursive Mirroring & Offline Conversion**: BFS crawling with cycle deduplication, `-r`/`-l`/`-m`/`-p`/`-k`/`-K`/`--convert-file-only`/`-E`, `robots.txt` (in-memory under `--spider`/`--delete-after`/`-nc`/read-only) & `<meta name="robots" content="nofollow">`, HTML/CSS byte-span extraction, `-A`/`-R`/`--accept-regex`/`--reject-regex`/`-D`/`--exclude-domains`/`-H`/`-L`/`-np`/`-I`/`-X`/`--https-only`/`--follow-ftp`/`--rejected-log`, directory layout controls (`-nd`/`-x`/`-nH`/`--protocol-directories`/`--cut-dirs`), safe `--delete-after` (preserving skipped files and pre-existing directories), zero-disk recursive `--spider`, `-i -F -B`, and recursive FTP with timestamping.

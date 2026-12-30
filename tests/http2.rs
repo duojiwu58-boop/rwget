@@ -284,6 +284,17 @@ async fn segments_share_one_http2_connection_and_recover_from_a_reset() {
     let peers: HashSet<_> = requests.iter().map(|req| req.peer).collect();
     assert_eq!(peers.len(), 1, "HTTP/2 multiplexes the segments");
 
+    let sandbox = Sandbox::new("http2-jobs");
+    let wrong = format!("--sha256={}", "0".repeat(64));
+    let targets: Vec<String> = ["/a", "/b", "/c", "/d"].map(|p| server.url(p)).to_vec();
+    let mut args = vec!["--http-version=2", "--jobs=4", "--segments=4"];
+    args.extend([&sum, &sum, &wrong, &sum].map(|digest| digest.as_str()));
+    args.extend(targets.iter().map(String::as_str));
+    let result = run(&sandbox, &ca, &args, &[]);
+    assert_eq!(result.exit_code, Some(8), "{}", result.sanitized_stderr);
+    assert!(result.sanitized_stderr.contains("mismatch for URL 3"));
+    assert_eq!(result.work_files, ["a", "b", "d"]);
+
     let url = server.url("/reset");
     let result = run(
         &sandbox,
