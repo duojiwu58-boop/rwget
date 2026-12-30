@@ -49,6 +49,8 @@ pub struct GatedReply {
     pub body: Vec<u8>,
     /// Holds the whole response until [`GatedHttpServer::release`] is called with this name.
     pub gate: Option<String>,
+    /// Sends this many body bytes, then holds the rest until the named gate opens.
+    pub pause: Option<(usize, String)>,
     /// Closes the connection after this many body bytes while still declaring the full length.
     pub cut_after: Option<usize>,
 }
@@ -60,6 +62,7 @@ impl GatedReply {
             headers: Vec::new(),
             body: body.into(),
             gate: None,
+            pause: None,
             cut_after: None,
         }
     }
@@ -94,6 +97,11 @@ impl GatedReply {
         self
     }
 
+    pub fn with_pause(mut self, bytes: usize, gate: impl Into<String>) -> Self {
+        self.pause = Some((bytes, gate.into()));
+        self
+    }
+
     pub fn with_cut_after(mut self, bytes: usize) -> Self {
         self.cut_after = Some(bytes);
         self
@@ -121,6 +129,10 @@ struct Shared {
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Activity> {
         self.activity.lock().expect("lock server activity")
+    }
+
+    fn wait_for_gate(&self, gate: &str) {
+        self.wait_until(GATE_TIMEOUT, |a| a.all_open || a.open_gates.contains(gate));
     }
 
     fn wait_until(&self, timeout: Duration, ready: impl Fn(&Activity) -> bool) -> bool {
@@ -262,7 +274,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
 
     let reply = (shared.handler)(&request);
     if let Some(gate) = &reply.gate {
-        shared.wait_until(GATE_TIMEOUT, |a| a.all_open || a.open_gates.contains(gate));
+        shared.wait_for_gate(gate);
     }
 
     let mut wire = format!(
@@ -277,7 +289,15 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
     wire.extend_from_slice(b"\r\n");
     if request.method != "HEAD" {
         let sent = reply.cut_after.unwrap_or(usize::MAX).min(reply.body.len());
-        wire.extend_from_slice(&reply.body[..sent]);
+        let mut body = &reply.body[..sent];
+        if let Some((bytes, gate)) = &reply.pause {
+            let (first, rest) = body.split_at((*bytes).min(sent));
+            wire.extend_from_slice(first);
+            stream.write_all(&std::mem::take(&mut wire))?;
+            shared.wait_for_gate(gate);
+            body = rest;
+        }
+        wire.extend_from_slice(body);
     }
 
     // The client may start its next request as soon as the last byte arrives, so the request

@@ -23,14 +23,14 @@ use std::time::Duration;
 use crate::cli::{
     format_redacted_cli_args, is_sensitive_directive_name, normalize_directive_name, parse_args,
     parse_cert_file_type, parse_check_certificate, parse_comma_list_opt, parse_compression_mode,
-    parse_directory_list_opt, parse_http_method, parse_prefer_family, parse_progress_style,
-    parse_regex_type, parse_report_speed, parse_restrict_file_names, parse_retry_on_http_error,
-    parse_secure_protocol, parse_user_header, parse_warc_header, parse_wget_bool, parse_wget_bytes,
-    parse_wget_number, parse_wget_number_inf, parse_wget_rate, parse_wget_reclevel,
-    parse_wget_time, redact_directive_for_debug, redact_header_text, redact_url_userinfo_text,
-    validate_encoding_name, validate_header_value, CertFileType, CliAction, CompressionMode,
-    ConfigMode, InputFile, OutputDocument, PreferFamily, ProgressStyle, RegexType,
-    RestrictFileNames, SecretString, SecureProtocol, UserHeader,
+    parse_count, parse_directory_list_opt, parse_http_method, parse_prefer_family,
+    parse_progress_style, parse_regex_type, parse_report_speed, parse_restrict_file_names,
+    parse_retry_on_http_error, parse_secure_protocol, parse_user_header, parse_warc_header,
+    parse_wget_bool, parse_wget_bytes, parse_wget_number, parse_wget_number_inf, parse_wget_rate,
+    parse_wget_reclevel, parse_wget_time, redact_directive_for_debug, redact_header_text,
+    redact_url_userinfo_text, validate_encoding_name, validate_header_value, CertFileType,
+    CliAction, CompressionMode, ConfigMode, InputFile, OutputDocument, PreferFamily, ProgressStyle,
+    RegexType, RestrictFileNames, SecretString, SecureProtocol, UserHeader, MAX_JOBS,
 };
 use crate::error::{RwgetError, WgetExitCode};
 
@@ -305,6 +305,8 @@ pub struct Options {
     pub spider: bool,
     /// Maximum number of HTTP redirects followed per URL (`--max-redirect`, default `20`).
     pub max_redirect: usize,
+    /// Maximum number of independent files downloaded at once (`--jobs`, default `1`).
+    pub jobs: usize,
     /// Ordered custom HTTP headers from `--header` / `.wgetrc` `header`.
     pub user_headers: Vec<UserHeader>,
     /// Custom `User-Agent` header (`None` = default `rwget/<version>`, `Some("")` = omit).
@@ -602,6 +604,7 @@ impl Default for Options {
             directory_prefix: None,
             spider: false,
             max_redirect: DEFAULT_MAX_REDIRECT,
+            jobs: 1,
             user_headers: Vec::new(),
             user_agent: None,
             referer: None,
@@ -784,6 +787,7 @@ impl fmt::Debug for Options {
             .field("directory_prefix", &self.directory_prefix)
             .field("spider", &self.spider)
             .field("max_redirect", &self.max_redirect)
+            .field("jobs", &self.jobs)
             .field("user_headers", &self.user_headers)
             .field("user_agent", &self.user_agent)
             .field("referer", &referer)
@@ -957,6 +961,7 @@ pub enum ConfigOverride {
     DirPrefix(Option<PathBuf>),
     Spider(bool),
     MaxRedirect(usize),
+    Jobs(usize),
     Header(Option<UserHeader>),
     UserAgent(String),
     Referer(Option<String>),
@@ -1126,6 +1131,7 @@ impl fmt::Debug for ConfigOverride {
             Self::DirPrefix(v) => f.debug_tuple("DirPrefix").field(v).finish(),
             Self::Spider(v) => f.debug_tuple("Spider").field(v).finish(),
             Self::MaxRedirect(v) => f.debug_tuple("MaxRedirect").field(v).finish(),
+            Self::Jobs(v) => f.debug_tuple("Jobs").field(v).finish(),
             Self::Header(v) => f.debug_tuple("Header").field(v).finish(),
             Self::UserAgent(v) => f.debug_tuple("UserAgent").field(v).finish(),
             Self::Referer(v) => f
@@ -1402,6 +1408,9 @@ pub fn parse_config_line(line: &str) -> Result<Option<ConfigOverride>, ConfigLin
         }
         "spider" => ConfigOverride::Spider(
             parse_wget_bool(raw_name, val).map_err(ConfigLineError::InvalidValue)?,
+        ),
+        "jobs" => ConfigOverride::Jobs(
+            parse_count(raw_name, val, MAX_JOBS).map_err(ConfigLineError::InvalidValue)?,
         ),
         "maxredirect" => ConfigOverride::MaxRedirect(
             parse_wget_number(raw_name, val).map_err(ConfigLineError::InvalidValue)?,
@@ -1948,6 +1957,7 @@ struct BuilderState {
     directory_prefix: Option<PathBuf>,
     spider: bool,
     max_redirect: usize,
+    jobs: usize,
     user_headers: Vec<UserHeader>,
     user_agent: Option<String>,
     referer: Option<String>,
@@ -2117,6 +2127,7 @@ impl BuilderState {
             directory_prefix: None,
             spider: false,
             max_redirect: DEFAULT_MAX_REDIRECT,
+            jobs: 1,
             user_headers: Vec::new(),
             user_agent: None,
             referer: None,
@@ -2273,6 +2284,7 @@ impl BuilderState {
             ConfigOverride::DirPrefix(v) => self.directory_prefix = v,
             ConfigOverride::Spider(v) => self.spider = v,
             ConfigOverride::MaxRedirect(v) => self.max_redirect = v,
+            ConfigOverride::Jobs(v) => self.jobs = v,
             ConfigOverride::Header(Some(h)) => self.user_headers.push(h),
             ConfigOverride::Header(None) => self.user_headers.clear(),
             ConfigOverride::UserAgent(v) => self.user_agent = Some(v),
@@ -2612,6 +2624,7 @@ impl BuilderState {
             directory_prefix: self.directory_prefix,
             spider: self.spider,
             max_redirect: self.max_redirect,
+            jobs: self.jobs,
             user_headers: self.user_headers,
             user_agent: self.user_agent,
             referer: self.referer,
@@ -2854,6 +2867,7 @@ pub fn resolve(ctx: &RunContext) -> Result<ResolvedCommand, RwgetError> {
             }
             CliAction::SetSpider(v) => state.spider = v,
             CliAction::SetMaxRedirect(n) => state.max_redirect = n,
+            CliAction::SetJobs(n) => state.jobs = n,
             CliAction::AddHeader(Some(h)) => state.user_headers.push(h),
             CliAction::AddHeader(None) => state.user_headers.clear(),
             CliAction::SetUserAgent(ua) => state.user_agent = Some(ua),

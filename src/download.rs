@@ -43,8 +43,8 @@ use crate::resume::{
     ResumeState,
 };
 use crate::retry::{
-    cancelled_error, system_time_to_unix_secs, CancellationToken, DownloadClock, RateLimiter,
-    RetryPolicy, SystemClock, SystemWallClock, WallClock,
+    cancelled_error, system_time_to_unix_secs, CancellationToken, DownloadClock, RateBudget,
+    RateLimiter, RetryPolicy, SystemClock, SystemWallClock, WallClock,
 };
 use crate::transport::{TransportClient, TransportRequest, TransportResponse};
 use crate::url_policy::{resolve_hsts_file_path, HstsStore};
@@ -70,6 +70,8 @@ pub struct DownloadControls {
     pub wall_clock: Arc<dyn WallClock>,
     /// Cancellation token checked before every attempt and throughout network I/O & sleeps.
     pub cancel: CancellationToken,
+    /// `--limit-rate` budget shared by overlapping transfers; `None` limits each on its own.
+    rate_budget: Option<Arc<RateBudget>>,
 }
 
 impl DownloadControls {
@@ -80,6 +82,7 @@ impl DownloadControls {
             clock: Arc::new(SystemClock::new()),
             wall_clock: Arc::new(SystemWallClock::new()),
             cancel: CancellationToken::new(),
+            rate_budget: None,
         }
     }
 
@@ -90,6 +93,22 @@ impl DownloadControls {
             clock,
             wall_clock: Arc::new(SystemWallClock::new()),
             cancel,
+            rate_budget: None,
+        }
+    }
+
+    /// Returns controls whose transfers share one `--limit-rate` budget.
+    pub(crate) fn sharing_rate(&self, options: &Options) -> Self {
+        Self {
+            rate_budget: RateBudget::new(options.limit_rate),
+            ..self.clone()
+        }
+    }
+
+    fn rate_limiter(&self, options: &Options) -> RateLimiter {
+        match &self.rate_budget {
+            Some(budget) => RateLimiter::sharing(Arc::clone(budget)),
+            None => RateLimiter::new(options.limit_rate, self.clock.now()),
         }
     }
 
@@ -373,6 +392,18 @@ impl SessionState {
             cookies,
             hsts,
             hsts_path,
+            warc: None,
+            total_downloaded_bytes: 0,
+        }
+    }
+
+    /// Returns a handle for one overlapping download: cookies and HSTS stay shared, while
+    /// WARC output and byte accounting remain with `self`.
+    pub(crate) fn for_task(&self) -> Self {
+        Self {
+            cookies: self.cookies.clone(),
+            hsts: self.hsts.clone(),
+            hsts_path: None,
             warc: None,
             total_downloaded_bytes: 0,
         }
@@ -2612,7 +2643,7 @@ async fn save_response_body_for_plan<O: Write, E: Write>(
             };
             let decoder_kind =
                 select_response_decoder(options.compression, method, status, response.headers());
-            let mut rate_limiter = RateLimiter::new(options.limit_rate, controls.clock.now());
+            let mut rate_limiter = controls.rate_limiter(options);
             let mut wire_bytes: u64 = 0;
             let mut body_bytes_written: u64 = 0;
 
@@ -2877,7 +2908,7 @@ async fn handle_full_file_response<E: Write>(
         }
     }
 
-    let mut rate_limiter = RateLimiter::new(options.limit_rate, controls.clock.now());
+    let mut rate_limiter = controls.rate_limiter(options);
     let mut wire_bytes_received: u64 = 0;
     let mut body_bytes_written: u64 = 0;
 
@@ -3013,7 +3044,7 @@ async fn handle_single_shot_partial_response<O: Write, E: Write>(
         ));
     }
 
-    let mut rate_limiter = RateLimiter::new(options.limit_rate, controls.clock.now());
+    let mut rate_limiter = controls.rate_limiter(options);
     let mut received_this_resp: u64 = 0;
 
     match output_plan {
@@ -3407,7 +3438,7 @@ async fn handle_partial_content_response<E: Write>(
     };
 
     let backing = std::mem::replace(&mut partial.backing, ActiveFileBacking::None);
-    let mut rate_limiter = RateLimiter::new(options.limit_rate, controls.clock.now());
+    let mut rate_limiter = controls.rate_limiter(options);
     let mut received_this_resp: u64 = 0;
 
     match backing {
@@ -4258,11 +4289,8 @@ async fn send_once_with_timeout(
     read_timeout: Option<Duration>,
     cancel: &CancellationToken,
 ) -> Result<TransportResponse, RwgetError> {
-    if cancel.is_cancelled() {
-        return Err(cancelled_error());
-    }
-
-    match read_timeout {
+    let slot = client.request_slot(cancel).await?;
+    let response = match read_timeout {
         Some(rt) => {
             tokio::select! {
                 biased;
@@ -4282,7 +4310,8 @@ async fn send_once_with_timeout(
                 res = client.send_once(request) => res,
             }
         }
-    }
+    }?;
+    Ok(response.occupy(slot))
 }
 
 async fn next_chunk_with_timeout(

@@ -19,6 +19,7 @@ pub mod proxy;
 pub mod resume;
 pub mod retry;
 pub mod robots;
+mod scheduler;
 pub mod tls;
 pub mod transport;
 pub mod url_policy;
@@ -522,6 +523,7 @@ fn long_opt_takes_separate_value(name: &str) -> bool {
             | "output-document"
             | "directory-prefix"
             | "max-redirect"
+            | "jobs"
             | "header"
             | "user-agent"
             | "referer"
@@ -705,6 +707,7 @@ Download, resume, timestamping, retries, timeouts, pacing, and networking:\n\
        --waitretry=SECONDS         linear backoff up to SECONDS between retries (default 10)\n\
        --retry-connrefused         retry even if connection is refused\n\
        --retry-on-http-error=CODES comma-separated HTTP status codes (100-599) to retry\n\
+       --jobs=N                    download up to N separate files at once (1-32, default 1)\n\
   -w,  --wait=SECONDS              wait SECONDS between retrievals\n\
        --random-wait               wait from 0.5*WAIT...1.5*WAIT secs between retrievals\n\
   -Q,  --quota=NUMBER              set retrieval quota to NUMBER bytes (0/inf = unlimited)\n\

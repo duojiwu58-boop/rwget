@@ -1,4 +1,4 @@
-//! Multi-URL and `-i FILE` / `-i -` sequential batch execution, shared session
+//! Multi-URL and `-i FILE` / `-i -` batch execution (sequential by default), shared session
 //! persistence (cookies + HSTS), multi-URL `-O` concatenation, and exit aggregation.
 
 use std::ffi::OsString;
@@ -22,6 +22,7 @@ use crate::output::{
 };
 use crate::proxy;
 use crate::retry::cancelled_error;
+use crate::scheduler;
 use crate::transport::TransportClient;
 use crate::url_policy::{normalize_target_url, normalize_target_url_str};
 
@@ -265,6 +266,7 @@ where
         }
     };
 
+    let overlapping = scheduler::can_overlap(options, raw_urls, effective_cwd, &mut log);
     if options.recursive || options.page_requisites {
         Box::pin(mirror::run_recursive_batch(
             client,
@@ -303,6 +305,18 @@ where
                 stdout,
                 &mut log,
             ))
+            .await;
+        } else if overlapping {
+            scheduler::run_overlapping(
+                client,
+                options,
+                raw_urls,
+                effective_cwd,
+                controls,
+                &mut session,
+                &mut tracker,
+                &mut log,
+            )
             .await;
         } else {
             let mut conversion = ConversionRegistry::new();

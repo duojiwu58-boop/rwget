@@ -20,15 +20,21 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Method, StatusCode, Version};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
 use crate::cli::PreferFamily;
 use crate::config::Options;
 use crate::error::{ErrorDetail, RwgetError, WgetExitCode};
 use crate::proxy::ProxyRoute;
+use crate::retry::{cancelled_error, CancellationToken};
 use crate::tls::{
     classify_reqwest_error, find_tls_verification_error, sanitize_error_detail, TlsConfig,
 };
+
+/// Requests that may be waiting for or transferring a response at the same time, across all
+/// `--jobs` downloads and their segments.
+pub const MAX_REQUESTS_IN_FLIGHT: usize = 32;
 
 /// IP address family filtering and preference policy (`-4`, `-6`, `--prefer-family`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -383,9 +389,16 @@ pub struct StreamStats {
 /// Streaming HTTP/HTTPS response whose body is read incrementally without full-body buffering.
 pub struct TransportResponse {
     inner: reqwest::Response,
+    slot: Option<OwnedSemaphorePermit>,
 }
 
 impl TransportResponse {
+    /// Keeps `slot` occupied until the body ends or this response is dropped.
+    pub(crate) fn occupy(mut self, slot: OwnedSemaphorePermit) -> Self {
+        self.slot = Some(slot);
+        self
+    }
+
     /// Returns the HTTP status code.
     pub fn status(&self) -> StatusCode {
         self.inner.status()
@@ -425,7 +438,12 @@ impl TransportResponse {
         ignore_length: bool,
     ) -> Result<Option<Bytes>, RwgetError> {
         match self.inner.chunk().await {
-            Ok(chunk) => Ok(chunk),
+            Ok(chunk) => {
+                if chunk.is_none() {
+                    self.slot = None;
+                }
+                Ok(chunk)
+            }
             // Ignoring a declared length must not hide a broken chunk stream.
             Err(err)
                 if ignore_length
@@ -498,6 +516,7 @@ pub struct TransportClient {
     config: TransportConfig,
     clients: Mutex<HashMap<ProxyRoute, reqwest::Client>>,
     dns_cache: Arc<Mutex<HashMap<String, Vec<SocketAddr>>>>,
+    request_slots: Arc<Semaphore>,
 }
 
 impl TransportClient {
@@ -507,6 +526,27 @@ impl TransportClient {
             config,
             clients: Mutex::new(HashMap::new()),
             dns_cache: Arc::new(Mutex::new(HashMap::new())),
+            request_slots: Arc::new(Semaphore::new(MAX_REQUESTS_IN_FLIGHT)),
+        }
+    }
+
+    /// Replaces [`MAX_REQUESTS_IN_FLIGHT`] for this client.
+    pub fn with_request_limit(mut self, limit: usize) -> Self {
+        self.request_slots = Arc::new(Semaphore::new(limit));
+        self
+    }
+
+    /// Waits for a free request slot. Callers must not hold one while they wait for another.
+    pub(crate) async fn request_slot(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<OwnedSemaphorePermit, RwgetError> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(cancelled_error()),
+            slot = Arc::clone(&self.request_slots).acquire_owned() => {
+                Ok(slot.expect("request slots are never closed"))
+            }
         }
     }
 
@@ -657,7 +697,10 @@ impl TransportClient {
             .await
             .map_err(|err| classify_reqwest_error(&err))?;
 
-        Ok(TransportResponse { inner: response })
+        Ok(TransportResponse {
+            inner: response,
+            slot: None,
+        })
     }
 
     fn client_for_route(&self, route: &ProxyRoute) -> Result<reqwest::Client, RwgetError> {

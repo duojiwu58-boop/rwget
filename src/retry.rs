@@ -11,6 +11,7 @@
 //!   `AuthError`, `ProtocolError`, cancellation, or any transfer after bytes have already
 //!   been emitted to `-O -` stdout.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -43,7 +44,14 @@ pub struct CancellationToken {
 #[derive(Default)]
 struct CancelInner {
     cancelled: AtomicBool,
-    wakers: Mutex<Vec<Waker>>,
+    waiters: Mutex<Waiters>,
+}
+
+/// Wakers of the pending [`CancelledFuture`]s, each removed again when its future is dropped.
+#[derive(Default)]
+struct Waiters {
+    next_id: u64,
+    wakers: HashMap<u64, Waker>,
 }
 
 impl CancellationToken {
@@ -56,10 +64,10 @@ impl CancellationToken {
     pub fn cancel(&self) {
         if !self.inner.cancelled.swap(true, Ordering::SeqCst) {
             let wakers = {
-                let mut guard = self.inner.wakers.lock().expect("cancel wakers lock");
-                std::mem::take(&mut *guard)
+                let mut waiters = self.inner.waiters.lock().expect("cancel wakers lock");
+                std::mem::take(&mut waiters.wakers)
             };
-            for waker in wakers {
+            for waker in wakers.into_values() {
                 waker.wake();
             }
         }
@@ -74,6 +82,7 @@ impl CancellationToken {
     pub fn cancelled(&self) -> CancelledFuture {
         CancelledFuture {
             inner: Arc::clone(&self.inner),
+            id: None,
         }
     }
 }
@@ -89,25 +98,39 @@ impl fmt::Debug for CancellationToken {
 /// Future returned by [`CancellationToken::cancelled`].
 pub struct CancelledFuture {
     inner: Arc<CancelInner>,
+    id: Option<u64>,
 }
 
 impl Future for CancelledFuture {
     type Output = ();
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         if self.inner.cancelled.load(Ordering::SeqCst) {
             return Poll::Ready(());
         }
 
-        let mut guard = self.inner.wakers.lock().expect("cancel wakers lock");
+        let inner = Arc::clone(&self.inner);
+        let mut waiters = inner.waiters.lock().expect("cancel wakers lock");
         // Re-check after acquiring the lock so `cancel()` can never race and lose our waker.
         if self.inner.cancelled.load(Ordering::SeqCst) {
             return Poll::Ready(());
         }
-        if !guard.iter().any(|existing| existing.will_wake(cx.waker())) {
-            guard.push(cx.waker().clone());
-        }
+        let id = *self.id.get_or_insert_with(|| {
+            waiters.next_id += 1;
+            waiters.next_id
+        });
+        waiters.wakers.insert(id, cx.waker().clone());
         Poll::Pending
+    }
+}
+
+impl Drop for CancelledFuture {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            if let Ok(mut waiters) = self.inner.waiters.lock() {
+                waiters.wakers.remove(&id);
+            }
+        }
     }
 }
 
@@ -320,15 +343,56 @@ pub struct RateLimiter {
     limit_bytes_per_sec: Option<u64>,
     transfer_start: Duration,
     bytes_transferred: u64,
+    shared: Option<Arc<RateBudget>>,
+}
+
+/// One `--limit-rate` timeline shared by overlapping transfers, so their combined rate stays
+/// within the limit no matter how many run.
+#[derive(Debug)]
+pub struct RateBudget {
+    bytes_per_sec: u64,
+    busy_until: Mutex<Duration>,
+}
+
+impl RateBudget {
+    /// Creates a budget, or `None` when `bytes_per_sec` means "unlimited".
+    pub fn new(bytes_per_sec: Option<u64>) -> Option<Arc<Self>> {
+        bytes_per_sec.filter(|&rate| rate > 0).map(|bytes_per_sec| {
+            Arc::new(Self {
+                bytes_per_sec,
+                busy_until: Mutex::new(Duration::ZERO),
+            })
+        })
+    }
+
+    /// Books `bytes` after everything already booked and returns how long to wait from `now`.
+    fn book(&self, bytes: u64, now: Duration) -> Duration {
+        let cost = Duration::try_from_secs_f64(bytes as f64 / self.bytes_per_sec as f64)
+            .unwrap_or(Duration::MAX);
+        let mut busy_until = self.busy_until.lock().expect("rate budget lock");
+        *busy_until = now.max(*busy_until).saturating_add(cost);
+        *busy_until - now
+    }
 }
 
 impl RateLimiter {
+    /// Creates a limiter that draws from a budget shared with other transfers.
+    pub fn sharing(budget: Arc<RateBudget>) -> Self {
+        Self {
+            limit_bytes_per_sec: Some(budget.bytes_per_sec),
+            transfer_start: Duration::ZERO,
+            bytes_transferred: 0,
+            shared: Some(budget),
+        }
+    }
+
     /// Creates a new [`RateLimiter`] anchored at `transfer_start` (from `clock.now()`).
     pub fn new(limit_bytes_per_sec: Option<u64>, transfer_start: Duration) -> Self {
         Self {
             limit_bytes_per_sec: limit_bytes_per_sec.filter(|&rate| rate > 0),
             transfer_start,
             bytes_transferred: 0,
+            shared: None,
         }
     }
 
@@ -347,6 +411,14 @@ impl RateLimiter {
         };
         if chunk_bytes == 0 {
             return Ok(());
+        }
+
+        if let Some(budget) = &self.shared {
+            let wait = budget.book(chunk_bytes, clock.now());
+            return match clock.sleep(wait, cancel).await {
+                true => Ok(()),
+                false => Err(cancelled_error()),
+            };
         }
 
         self.bytes_transferred = self.bytes_transferred.saturating_add(chunk_bytes);
@@ -371,8 +443,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        cancelled_error, CancellationToken, DownloadClock, RateLimiter, RetryPolicy, SleepFuture,
-        INFINITE_RETRY_MIN_BACKOFF,
+        cancelled_error, CancellationToken, DownloadClock, RateBudget, RateLimiter, RetryPolicy,
+        SleepFuture, SystemClock, INFINITE_RETRY_MIN_BACKOFF,
     };
     use crate::error::{ErrorDetail, RwgetError, WgetExitCode};
 
@@ -533,6 +605,48 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.detail(), ErrorDetail::Cancelled);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_budget_caps_the_combined_rate_of_overlapping_transfers() {
+        const RATE: u64 = 16 * 1024;
+        let clock = std::sync::Arc::new(SystemClock::new());
+        let budget = RateBudget::new(Some(RATE)).unwrap();
+        let received = std::sync::Arc::new(Mutex::new(0u64));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..3 {
+            let (clock, received) = (clock.clone(), received.clone());
+            let mut limiter = RateLimiter::sharing(budget.clone());
+            tasks.spawn(async move {
+                let cancel = CancellationToken::new();
+                for _ in 0..4 {
+                    limiter.throttle(RATE, &*clock, &cancel).await.unwrap();
+                    let mut total = received.lock().unwrap();
+                    *total += RATE;
+                    let allowed = clock.now().as_secs_f64() * RATE as f64;
+                    assert!(*total as f64 <= allowed + 1.0, "{total} > {allowed}");
+                }
+            });
+        }
+        while let Some(done) = tasks.join_next().await {
+            done.unwrap();
+        }
+        let elapsed = clock.now();
+        assert!(elapsed >= Duration::from_secs(12), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(12_100), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn dropped_cancellation_waits_leave_no_wakers_behind() {
+        let token = CancellationToken::new();
+        for _ in 0..100 {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => unreachable!(),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        assert!(token.inner.waiters.lock().unwrap().wakers.is_empty());
     }
 
     #[tokio::test]

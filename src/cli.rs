@@ -21,6 +21,9 @@ use http::header::{HeaderName, HeaderValue};
 
 use crate::error::{RwgetError, WgetExitCode};
 
+/// Highest accepted `--jobs` value.
+pub const MAX_JOBS: usize = 32;
+
 /// Target selected by `-O` / `--output-document` / `.wgetrc` `output_document`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutputDocument {
@@ -299,6 +302,8 @@ pub enum CliAction {
     SetSpider(bool),
     /// `--max-redirect=NUMBER`
     SetMaxRedirect(usize),
+    /// `--jobs=N`
+    SetJobs(usize),
     /// `--header=STRING` (`None` clears all previously configured headers)
     AddHeader(Option<UserHeader>),
     /// `-U AGENT` / `--user-agent=AGENT` (`""` omits `User-Agent`)
@@ -594,6 +599,7 @@ impl fmt::Debug for CliAction {
             Self::SetDirectoryPrefix(v) => f.debug_tuple("SetDirectoryPrefix").field(v).finish(),
             Self::SetSpider(v) => f.debug_tuple("SetSpider").field(v).finish(),
             Self::SetMaxRedirect(v) => f.debug_tuple("SetMaxRedirect").field(v).finish(),
+            Self::SetJobs(v) => f.debug_tuple("SetJobs").field(v).finish(),
             Self::AddHeader(v) => f.debug_tuple("AddHeader").field(v).finish(),
             Self::SetUserAgent(v) => f.debug_tuple("SetUserAgent").field(v).finish(),
             Self::SetReferer(v) => f
@@ -927,6 +933,19 @@ pub fn parse_wget_number(option_label: &str, value: &str) -> Result<usize, Rwget
         ));
     }
     Ok(parsed as usize)
+}
+
+/// Parses a decimal count in `1..=max` for `rwget` extension options such as `--jobs`.
+pub fn parse_count(option_label: &str, value: &str, max: usize) -> Result<usize, RwgetError> {
+    parse_wget_number(option_label, value)
+        .ok()
+        .filter(|count| (1..=max).contains(count))
+        .ok_or_else(|| {
+            RwgetError::new(
+                WgetExitCode::ParseError,
+                format!("rwget: {option_label}: Invalid count '{value}'; use 1 to {max}."),
+            )
+        })
 }
 
 /// Parses a GNU Wget non-negative integer or `"inf"` (case-insensitive -> `0`),
@@ -2032,6 +2051,11 @@ fn parse_long_option(
         "no-spider" => {
             reject_attached_value("no-spider", &attached_val)?;
             actions.push(CliAction::SetSpider(false));
+        }
+        "jobs" => {
+            let val = take_required_long_value("jobs", attached_val, args, idx)?;
+            let text = os_to_utf8("--jobs", &val, false)?;
+            actions.push(CliAction::SetJobs(parse_count("--jobs", &text, MAX_JOBS)?));
         }
         "max-redirect" => {
             let val = take_required_long_value("max-redirect", attached_val, args, idx)?;
