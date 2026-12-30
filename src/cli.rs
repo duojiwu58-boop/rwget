@@ -25,6 +25,9 @@ use crate::error::{RwgetError, WgetExitCode};
 /// Highest accepted `--jobs` value.
 pub const MAX_JOBS: usize = 32;
 
+/// Highest accepted `--segments` value.
+pub const MAX_SEGMENTS: usize = 16;
+
 /// Target selected by `-O` / `--output-document` / `.wgetrc` `output_document`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutputDocument {
@@ -305,6 +308,8 @@ pub enum CliAction {
     SetMaxRedirect(usize),
     /// `--jobs=N`
     SetJobs(usize),
+    /// `--segments=N`
+    SetSegments(usize),
     /// `--sha256=HEX` (one per URL, in order)
     AddSha256(Sha256Digest),
     /// `--header=STRING` (`None` clears all previously configured headers)
@@ -603,6 +608,7 @@ impl fmt::Debug for CliAction {
             Self::SetSpider(v) => f.debug_tuple("SetSpider").field(v).finish(),
             Self::SetMaxRedirect(v) => f.debug_tuple("SetMaxRedirect").field(v).finish(),
             Self::SetJobs(v) => f.debug_tuple("SetJobs").field(v).finish(),
+            Self::SetSegments(v) => f.debug_tuple("SetSegments").field(v).finish(),
             Self::AddSha256(v) => f.debug_tuple("AddSha256").field(v).finish(),
             Self::AddHeader(v) => f.debug_tuple("AddHeader").field(v).finish(),
             Self::SetUserAgent(v) => f.debug_tuple("SetUserAgent").field(v).finish(),
@@ -2060,6 +2066,15 @@ fn parse_long_option(
             let val = take_required_long_value("jobs", attached_val, args, idx)?;
             let text = os_to_utf8("--jobs", &val, false)?;
             actions.push(CliAction::SetJobs(parse_count("--jobs", &text, MAX_JOBS)?));
+        }
+        "segments" => {
+            let val = take_required_long_value("segments", attached_val, args, idx)?;
+            let text = os_to_utf8("--segments", &val, false)?;
+            actions.push(CliAction::SetSegments(parse_count(
+                "--segments",
+                &text,
+                MAX_SEGMENTS,
+            )?));
         }
         "sha256" => {
             let val = take_required_long_value("sha256", attached_val, args, idx)?;

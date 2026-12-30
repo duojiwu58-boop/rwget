@@ -47,6 +47,7 @@ use crate::retry::{
     cancelled_error, system_time_to_unix_secs, CancellationToken, DownloadClock, RateBudget,
     RateLimiter, RetryPolicy, SystemClock, SystemWallClock, WallClock,
 };
+use crate::segments::{self, ProbeResult, SegmentMode, SegmentedDownload};
 use crate::transport::{TransportClient, TransportRequest, TransportResponse};
 use crate::url_policy::{resolve_hsts_file_path, HstsStore};
 use crate::warc::{
@@ -106,7 +107,15 @@ impl DownloadControls {
         }
     }
 
-    fn rate_limiter(&self, options: &Options) -> RateLimiter {
+    /// Like [`Self::sharing_rate`], but joins a budget that is already shared.
+    pub(crate) fn with_shared_rate(&self, options: &Options) -> Self {
+        match self.rate_budget {
+            Some(_) => self.clone(),
+            None => self.sharing_rate(options),
+        }
+    }
+
+    pub(crate) fn rate_limiter(&self, options: &Options) -> RateLimiter {
         match &self.rate_budget {
             Some(budget) => RateLimiter::sharing(Arc::clone(budget)),
             None => RateLimiter::new(options.limit_rate, self.clock.now()),
@@ -407,6 +416,19 @@ impl SessionState {
             hsts_path: None,
             warc: None,
             total_downloaded_bytes: 0,
+        }
+    }
+
+    /// Returns the `Cookie` header the jar holds for `url`.
+    pub(crate) fn cookie_header_for(&self, url: &Url, now: SystemTime) -> Option<HeaderValue> {
+        let cookies = self.cookies.as_ref()?.lock().cookie_header_for(url, now)?;
+        HeaderValue::from_str(&cookies).ok()
+    }
+
+    /// Stores the `Set-Cookie` headers of a response from `url`.
+    pub(crate) fn store_cookies(&self, url: &Url, headers: &HeaderMap, now: SystemTime) {
+        if let Some(jar) = &self.cookies {
+            jar.lock().store_from_headers(url, headers, now);
         }
     }
 
@@ -1045,6 +1067,7 @@ where
     let mut attempt: usize = 0;
     let mut origin_creds = auth::resolve_origin_credentials(options, &initial_url);
     let mut allow_origin_auth = true;
+    let mut segment_mode = SegmentMode::for_download(options, &active_method, &output_plan);
 
     if options.spider && options.verbosity == Verbosity::Verbose {
         let _ = writeln!(stderr, "Spider mode enabled. Check if remote file exists.");
@@ -1069,6 +1092,7 @@ where
             &mut allow_origin_auth,
             &mut total_redirects_followed,
             &mut use_head,
+            &mut segment_mode,
             &output_plan,
             &mut partial,
             &mut stdout_bytes_emitted,
@@ -1084,7 +1108,9 @@ where
         match attempt_res {
             Ok(outcome) => break Ok(outcome),
             Err(err) => {
-                if !policy.should_retry(&err, attempt, stdout_bytes_emitted) {
+                if segment_mode == SegmentMode::Finished
+                    || !policy.should_retry(&err, attempt, stdout_bytes_emitted)
+                {
                     break Err(err);
                 }
 
@@ -1330,6 +1356,7 @@ async fn execute_single_attempt<O, E>(
     allow_origin_auth: &mut bool,
     total_redirects_followed: &mut usize,
     use_head: &mut bool,
+    segment_mode: &mut SegmentMode,
     output_plan: &OutputPlan,
     partial: &mut PartialTransferState,
     stdout_bytes_emitted: &mut bool,
@@ -1449,6 +1476,14 @@ where
             }
         }
 
+        let sent_segment_probe = *segment_mode == SegmentMode::Probe
+            && !is_head_probe
+            && !sent_range
+            && method == Method::GET;
+        if sent_segment_probe {
+            segments::add_probe_headers(&mut req_headers);
+        }
+
         // Attach `If-Modified-Since` for `-N` when `if_modified_since == true` and file exists locally.
         if !is_head_probe
             && !sent_range
@@ -1489,15 +1524,9 @@ where
 
         // Attach matching cookies from session jar (honoring `--no-cookies` and user `--header`).
         if options.cookies && !user_touched_cookie && !req_headers.contains_key(COOKIE) {
-            if let Some(jar) = session.cookies.as_ref() {
-                if let Some(cookie_hdr) = jar
-                    .lock()
-                    .cookie_header_for(current_url, controls.wall_clock.now())
-                {
-                    if let Ok(val) = HeaderValue::from_str(&cookie_hdr) {
-                        req_headers.insert(COOKIE, val);
-                    }
-                }
+            if let Some(cookies) = session.cookie_header_for(current_url, controls.wall_clock.now())
+            {
+                req_headers.insert(COOKIE, cookies);
             }
         }
 
@@ -1605,10 +1634,7 @@ where
 
         // Store `Set-Cookie` headers on ALL HTTP responses (including 3xx & 401, matching Wget).
         if options.cookies {
-            if let Some(jar) = session.cookies.as_ref() {
-                jar.lock()
-                    .store_from_headers(current_url, response.headers(), now);
-            }
+            session.store_cookies(current_url, response.headers(), now);
         }
 
         // Observe HSTS headers on valid verified HTTPS responses only.
@@ -2048,6 +2074,57 @@ where
             continue;
         }
 
+        if sent_segment_probe
+            && matches!(
+                status,
+                StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE
+            )
+        {
+            let probe = segments::inspect_probe(&mut response, options, controls).await?;
+            let probe_headers = response.headers().clone();
+            // Frees the request slot before the segments wait for theirs.
+            drop(response);
+            match probe {
+                ProbeResult::SingleStream(reason) => {
+                    if options.verbosity == Verbosity::Verbose {
+                        let _ = writeln!(stderr, "Using a single connection: {reason}.");
+                    }
+                    *segment_mode = SegmentMode::Off;
+                    hop_auth_header = None;
+                    auth_challenged_on_hop = false;
+                    continue;
+                }
+                ProbeResult::Segments { total, validator } => {
+                    *segment_mode = SegmentMode::Finished;
+                    let credentials = origin_creds.as_ref().filter(|_| *allow_origin_auth);
+                    let repeatable = match &hop_auth_header {
+                        Some((AuthSchemeUsed::Basic, value)) => Some(value.clone()),
+                        // A Digest answer is only valid once, so each segment gets its own.
+                        Some(_) => None,
+                        None => credentials
+                            .filter(|_| sent_preemptive_basic)
+                            .and_then(auth::encode_basic_header),
+                    };
+                    let download = SegmentedDownload {
+                        client,
+                        options,
+                        controls,
+                        session,
+                        initial_url,
+                        url: current_url,
+                        headers: active_headers,
+                        authorization: repeatable,
+                        credentials,
+                        redirects_followed: *total_redirects_followed,
+                        output_plan,
+                        cwd: effective_cwd,
+                        transfer_start,
+                    };
+                    return Box::pin(download.run(&probe_headers, total, &validator, stderr)).await;
+                }
+            }
+        }
+
         // Handle `416 Range Not Satisfiable` when we issued a `Range` request.
         if status == StatusCode::RANGE_NOT_SATISFIABLE && sent_range {
             let ct = extract_content_type(response.headers());
@@ -2440,7 +2517,7 @@ fn existing_target_metadata(plan: &OutputPlan) -> Option<(PathBuf, SystemTime, u
     Some((target_path, mtime, meta.len()))
 }
 
-fn parse_last_modified(headers: &HeaderMap) -> Option<SystemTime> {
+pub(crate) fn parse_last_modified(headers: &HeaderMap) -> Option<SystemTime> {
     let raw = headers.get(LAST_MODIFIED)?.to_str().ok()?;
     httpdate::parse_http_date(raw.trim()).ok()
 }
@@ -4129,7 +4206,7 @@ async fn handle_range_not_satisfiable<E: Write>(
     })
 }
 
-fn extract_content_type(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn extract_content_type(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(CONTENT_TYPE)?.to_str().ok()?;
     let media = raw.split(';').next()?.trim().to_ascii_lowercase();
     if media.is_empty() {
@@ -4144,7 +4221,7 @@ fn extract_content_type(headers: &HeaderMap) -> Option<String> {
 /// 2. `--content-disposition` (RFC 6266 `filename*=` / `filename=`, strictly sanitized and
 ///    contained inside `target_dir`),
 /// 3. `-E` / `--adjust-extension`.
-fn resolve_final_output_plan(
+pub(crate) fn resolve_final_output_plan(
     options: &Options,
     plan: &OutputPlan,
     initial_url: &Url,
@@ -4347,7 +4424,7 @@ fn maybe_adjust_output_plan(
     }
 }
 
-fn commit_staged_for_plan(
+pub(crate) fn commit_staged_for_plan(
     staged: StagedFile,
     output_plan: &OutputPlan,
     options: &Options,
@@ -4379,7 +4456,7 @@ fn commit_staged_for_plan(
     }
 }
 
-async fn send_once_with_timeout(
+pub(crate) async fn send_once_with_timeout(
     client: &TransportClient,
     request: TransportRequest,
     read_timeout: Option<Duration>,
@@ -4410,7 +4487,7 @@ async fn send_once_with_timeout(
     Ok(response.occupy(slot))
 }
 
-async fn next_chunk_with_timeout(
+pub(crate) async fn next_chunk_with_timeout(
     response: &mut TransportResponse,
     read_timeout: Option<Duration>,
     ignore_length: bool,
@@ -5148,7 +5225,7 @@ pub fn sanitize_url_for_log(url: &Url) -> String {
     cloned.into()
 }
 
-fn log_saved<E: Write>(
+pub(crate) fn log_saved<E: Write>(
     verbosity: Verbosity,
     stderr: &mut E,
     safe_url: &str,

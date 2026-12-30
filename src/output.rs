@@ -1245,6 +1245,16 @@ impl StagedFile {
         Ok(staged)
     }
 
+    /// Writes `buf` at an absolute offset, which may lie beyond the current end.
+    pub(crate) fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("staged file handle already closed"))?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(buf)
+    }
+
     /// Compares the finished content with `expected`; without one this does nothing.
     pub(crate) async fn verify_sha256(
         &mut self,

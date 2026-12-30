@@ -21,6 +21,7 @@ pub mod resume;
 pub mod retry;
 pub mod robots;
 mod scheduler;
+mod segments;
 pub mod tls;
 pub mod transport;
 pub mod url_policy;
@@ -530,6 +531,7 @@ fn long_opt_takes_separate_value(name: &str) -> bool {
             | "directory-prefix"
             | "max-redirect"
             | "jobs"
+            | "segments"
             | "sha256"
             | "header"
             | "user-agent"
@@ -715,6 +717,7 @@ Download, resume, timestamping, retries, timeouts, pacing, and networking:\n\
        --retry-connrefused         retry even if connection is refused\n\
        --retry-on-http-error=CODES comma-separated HTTP status codes (100-599) to retry\n\
        --jobs=N                    download up to N separate files at once (1-32, default 1)\n\
+       --segments=N                fetch one large file as up to N ranges at once (1-16, default 1)\n\
        --sha256=HEX                verify the saved file before replacing anything (once per URL)\n\
   -w,  --wait=SECONDS              wait SECONDS between retrievals\n\
        --random-wait               wait from 0.5*WAIT...1.5*WAIT secs between retrievals\n\

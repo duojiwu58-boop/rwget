@@ -32,7 +32,7 @@ use crate::cli::{
     parse_wget_reclevel, parse_wget_time, redact_directive_for_debug, redact_header_text,
     redact_url_userinfo_text, validate_encoding_name, validate_header_value, CertFileType,
     CliAction, CompressionMode, ConfigMode, InputFile, OutputDocument, PreferFamily, ProgressStyle,
-    RegexType, RestrictFileNames, SecretString, SecureProtocol, UserHeader, MAX_JOBS,
+    RegexType, RestrictFileNames, SecretString, SecureProtocol, UserHeader, MAX_JOBS, MAX_SEGMENTS,
 };
 use crate::error::{RwgetError, WgetExitCode};
 
@@ -309,6 +309,8 @@ pub struct Options {
     pub max_redirect: usize,
     /// Maximum number of independent files downloaded at once (`--jobs`, default `1`).
     pub jobs: usize,
+    /// Maximum number of ranges of one file fetched at once (`--segments`, default `1`).
+    pub segments: usize,
     /// Digests from `--sha256`, one per URL of the batch in order.
     pub sha256: Vec<Sha256Digest>,
     /// Digest bound to the single URL these options are used for ([`Options::for_url`]).
@@ -611,6 +613,7 @@ impl Default for Options {
             spider: false,
             max_redirect: DEFAULT_MAX_REDIRECT,
             jobs: 1,
+            segments: 1,
             sha256: Vec::new(),
             expected_sha256: None,
             user_headers: Vec::new(),
@@ -796,6 +799,7 @@ impl fmt::Debug for Options {
             .field("spider", &self.spider)
             .field("max_redirect", &self.max_redirect)
             .field("jobs", &self.jobs)
+            .field("segments", &self.segments)
             .field("sha256", &self.sha256)
             .field("expected_sha256", &self.expected_sha256)
             .field("user_headers", &self.user_headers)
@@ -972,6 +976,7 @@ pub enum ConfigOverride {
     Spider(bool),
     MaxRedirect(usize),
     Jobs(usize),
+    Segments(usize),
     Header(Option<UserHeader>),
     UserAgent(String),
     Referer(Option<String>),
@@ -1142,6 +1147,7 @@ impl fmt::Debug for ConfigOverride {
             Self::Spider(v) => f.debug_tuple("Spider").field(v).finish(),
             Self::MaxRedirect(v) => f.debug_tuple("MaxRedirect").field(v).finish(),
             Self::Jobs(v) => f.debug_tuple("Jobs").field(v).finish(),
+            Self::Segments(v) => f.debug_tuple("Segments").field(v).finish(),
             Self::Header(v) => f.debug_tuple("Header").field(v).finish(),
             Self::UserAgent(v) => f.debug_tuple("UserAgent").field(v).finish(),
             Self::Referer(v) => f
@@ -1437,6 +1443,9 @@ pub fn parse_config_line(line: &str) -> Result<Option<ConfigOverride>, ConfigLin
         ),
         "jobs" => ConfigOverride::Jobs(
             parse_count(raw_name, val, MAX_JOBS).map_err(ConfigLineError::InvalidValue)?,
+        ),
+        "segments" => ConfigOverride::Segments(
+            parse_count(raw_name, val, MAX_SEGMENTS).map_err(ConfigLineError::InvalidValue)?,
         ),
         "maxredirect" => ConfigOverride::MaxRedirect(
             parse_wget_number(raw_name, val).map_err(ConfigLineError::InvalidValue)?,
@@ -1984,6 +1993,7 @@ struct BuilderState {
     spider: bool,
     max_redirect: usize,
     jobs: usize,
+    segments: usize,
     sha256: Vec<Sha256Digest>,
     user_headers: Vec<UserHeader>,
     user_agent: Option<String>,
@@ -2155,6 +2165,7 @@ impl BuilderState {
             spider: false,
             max_redirect: DEFAULT_MAX_REDIRECT,
             jobs: 1,
+            segments: 1,
             sha256: Vec::new(),
             user_headers: Vec::new(),
             user_agent: None,
@@ -2313,6 +2324,7 @@ impl BuilderState {
             ConfigOverride::Spider(v) => self.spider = v,
             ConfigOverride::MaxRedirect(v) => self.max_redirect = v,
             ConfigOverride::Jobs(v) => self.jobs = v,
+            ConfigOverride::Segments(v) => self.segments = v,
             ConfigOverride::Header(Some(h)) => self.user_headers.push(h),
             ConfigOverride::Header(None) => self.user_headers.clear(),
             ConfigOverride::UserAgent(v) => self.user_agent = Some(v),
@@ -2653,6 +2665,7 @@ impl BuilderState {
             spider: self.spider,
             max_redirect: self.max_redirect,
             jobs: self.jobs,
+            segments: self.segments,
             sha256: self.sha256,
             expected_sha256: None,
             user_headers: self.user_headers,
@@ -2898,6 +2911,7 @@ pub fn resolve(ctx: &RunContext) -> Result<ResolvedCommand, RwgetError> {
             CliAction::SetSpider(v) => state.spider = v,
             CliAction::SetMaxRedirect(n) => state.max_redirect = n,
             CliAction::SetJobs(n) => state.jobs = n,
+            CliAction::SetSegments(n) => state.segments = n,
             CliAction::AddSha256(digest) => state.sha256.push(digest),
             CliAction::AddHeader(Some(h)) => state.user_headers.push(h),
             CliAction::AddHeader(None) => state.user_headers.clear(),

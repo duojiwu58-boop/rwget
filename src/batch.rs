@@ -23,6 +23,7 @@ use crate::output::{
 use crate::proxy;
 use crate::retry::cancelled_error;
 use crate::scheduler;
+use crate::segments;
 use crate::transport::TransportClient;
 use crate::url_policy::{normalize_target_url, normalize_target_url_str};
 
@@ -266,6 +267,7 @@ where
         }
     };
 
+    segments::explain_single_stream(options, &mut log);
     let overlapping = scheduler::can_overlap(options, raw_urls, effective_cwd, &mut log);
     if options.recursive || options.page_requisites {
         Box::pin(mirror::run_recursive_batch(
@@ -583,6 +585,7 @@ async fn run_multi_url_concat_file<O, E>(
         per_url_opts.backups = 0;
         per_url_opts.unlink = false;
         per_url_opts.delete_after = false;
+        per_url_opts.segments = 1;
 
         match download_url_with_session(
             client,
