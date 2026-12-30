@@ -20,12 +20,13 @@ base64 = "0.22"
 bytes = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+h2 = "0.4"
 http = "1"
 httpdate = "1"
 md-5 = "0.10"
 psl = "2"
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
-reqwest = { version = "0.12.28", default-features = false, features = ["socks", "stream", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["http2", "socks", "stream", "rustls-tls-native-roots"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"

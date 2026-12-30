@@ -23,7 +23,7 @@ use rustls_pki_types::{
 use sha2::{Digest as _, Sha256};
 use x509_parser::prelude::{FromDer, SubjectPublicKeyInfo};
 
-use crate::cli::{CertFileType, SecureProtocol};
+use crate::cli::{CertFileType, HttpVersionPolicy, SecureProtocol};
 use crate::config::Options;
 use crate::error::{ErrorDetail, RwgetError, WgetExitCode};
 
@@ -355,12 +355,20 @@ impl TlsConfig {
     }
 
     /// Applies this unified Rustls TLS configuration to a `reqwest::ClientBuilder`
-    /// via `use_preconfigured_tls` with `http/1.1` ALPN.
+    /// via `use_preconfigured_tls`, offering the versions `policy` allows.
     pub(crate) fn apply_to_client_builder(
         &self,
         builder: reqwest::ClientBuilder,
+        policy: HttpVersionPolicy,
     ) -> Result<reqwest::ClientBuilder, RwgetError> {
-        let rustls_cfg = self.build_rustls_client_config(vec![b"http/1.1".to_vec()], true)?;
+        let (builder, alpn): (_, &[&[u8]]) = match policy {
+            HttpVersionPolicy::Http1 => (builder.http1_only(), &[b"http/1.1"]),
+            HttpVersionPolicy::Auto => (builder, &[b"h2", b"http/1.1"]),
+            // A server that ignores ALPN must never receive an HTTP/1.1 request.
+            HttpVersionPolicy::Http2 => (builder.http2_prior_knowledge(), &[b"h2"]),
+        };
+        let alpn = alpn.iter().map(|name| name.to_vec()).collect();
+        let rustls_cfg = self.build_rustls_client_config(alpn, true)?;
         Ok(builder.use_preconfigured_tls((*rustls_cfg).clone()))
     }
 
@@ -1216,6 +1224,65 @@ pub fn classify_reqwest_error(err: &reqwest::Error) -> RwgetError {
     }
 }
 
+/// Classifies a failed request for which HTTP/2 was mandatory.
+///
+/// Rejected negotiation and answers that are not HTTP/2 are protocol errors. A server may also
+/// just disconnect, which looks exactly like a broken HTTP/2 connection and stays a retryable
+/// network error.
+pub(crate) fn classify_required_http2_error(err: &reqwest::Error) -> RwgetError {
+    if is_http2_refusal(err) {
+        return RwgetError::new(
+            WgetExitCode::ProtocolError,
+            format!(
+                "rwget: the server does not speak HTTP/2: {}",
+                sanitize_error_detail(err)
+            ),
+        );
+    }
+    let general = classify_reqwest_error(err);
+    if general.exit_code() != WgetExitCode::NetworkError {
+        return general;
+    }
+    RwgetError::with_detail(
+        WgetExitCode::NetworkError,
+        general.detail(),
+        format!("{general} (--http-version=2 requires HTTP/2)"),
+    )
+}
+
+fn is_http2_refusal(err: &(dyn StdError + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(node) = current {
+        // `io::Error::source` skips the error it wraps, and TLS errors arrive wrapped twice.
+        let mut wrapped = Some(node);
+        while let Some(candidate) = wrapped {
+            wrapped = candidate
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::get_ref)
+                .map(|inner| inner as &(dyn StdError + 'static));
+            if matches!(
+                candidate.downcast_ref::<rustls::Error>(),
+                Some(rustls::Error::AlertReceived(
+                    rustls::AlertDescription::NoApplicationProtocol
+                ))
+            ) {
+                return true;
+            }
+            if candidate.downcast_ref::<h2::Error>().is_some_and(|h2_err| {
+                h2_err.is_library()
+                    && matches!(
+                        h2_err.reason(),
+                        Some(h2::Reason::FRAME_SIZE_ERROR | h2::Reason::PROTOCOL_ERROR)
+                    )
+            }) {
+                return true;
+            }
+        }
+        current = node.source();
+    }
+    false
+}
+
 /// Classifies a direct `tokio_rustls` / TCP `io::Error` into an [`RwgetError`].
 pub fn classify_rustls_io_error(err: &io::Error) -> RwgetError {
     if let Some(detail) = find_tls_verification_error(err) {
@@ -1275,7 +1342,7 @@ mod tests {
         is_connection_refused_error, is_rustls_verification_error, is_timeout_error,
         parse_pinned_pubkey_spec, redact_url_userinfo, TlsConfig,
     };
-    use crate::cli::SecureProtocol;
+    use crate::cli::{HttpVersionPolicy, SecureProtocol};
     use crate::error::{ErrorDetail, WgetExitCode};
 
     #[derive(Debug)]
@@ -1305,13 +1372,13 @@ mod tests {
     fn empty_or_invalid_extra_ca_certs_fail_with_ssl_verify_error() {
         let bad_pem = TlsConfig::new().with_extra_ca_pem(b"not a pem certificate".to_vec());
         let err = bad_pem
-            .apply_to_client_builder(reqwest::Client::builder())
+            .apply_to_client_builder(reqwest::Client::builder(), HttpVersionPolicy::Http1)
             .unwrap_err();
         assert_eq!(err.exit_code(), WgetExitCode::SslVerifyError);
 
         let empty_der = TlsConfig::new().with_extra_ca_der(Vec::new());
         let err = empty_der
-            .apply_to_client_builder(reqwest::Client::builder())
+            .apply_to_client_builder(reqwest::Client::builder(), HttpVersionPolicy::Http1)
             .unwrap_err();
         assert_eq!(err.exit_code(), WgetExitCode::SslVerifyError);
     }

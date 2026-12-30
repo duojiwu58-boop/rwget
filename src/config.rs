@@ -25,14 +25,15 @@ use crate::checksum::{self, ExpectedSha256, Sha256Digest};
 use crate::cli::{
     format_redacted_cli_args, is_sensitive_directive_name, normalize_directive_name, parse_args,
     parse_cert_file_type, parse_check_certificate, parse_comma_list_opt, parse_compression_mode,
-    parse_count, parse_directory_list_opt, parse_http_method, parse_prefer_family,
-    parse_progress_style, parse_regex_type, parse_report_speed, parse_restrict_file_names,
-    parse_retry_on_http_error, parse_secure_protocol, parse_user_header, parse_warc_header,
-    parse_wget_bool, parse_wget_bytes, parse_wget_number, parse_wget_number_inf, parse_wget_rate,
-    parse_wget_reclevel, parse_wget_time, redact_directive_for_debug, redact_header_text,
-    redact_url_userinfo_text, validate_encoding_name, validate_header_value, CertFileType,
-    CliAction, CompressionMode, ConfigMode, InputFile, OutputDocument, PreferFamily, ProgressStyle,
-    RegexType, RestrictFileNames, SecretString, SecureProtocol, UserHeader, MAX_JOBS, MAX_SEGMENTS,
+    parse_count, parse_directory_list_opt, parse_http_method, parse_http_version,
+    parse_prefer_family, parse_progress_style, parse_regex_type, parse_report_speed,
+    parse_restrict_file_names, parse_retry_on_http_error, parse_secure_protocol, parse_user_header,
+    parse_warc_header, parse_wget_bool, parse_wget_bytes, parse_wget_number, parse_wget_number_inf,
+    parse_wget_rate, parse_wget_reclevel, parse_wget_time, redact_directive_for_debug,
+    redact_header_text, redact_url_userinfo_text, validate_encoding_name, validate_header_value,
+    CertFileType, CliAction, CompressionMode, ConfigMode, HttpVersionPolicy, InputFile,
+    OutputDocument, PreferFamily, ProgressStyle, RegexType, RestrictFileNames, SecretString,
+    SecureProtocol, UserHeader, MAX_JOBS, MAX_SEGMENTS,
 };
 use crate::error::{RwgetError, WgetExitCode};
 
@@ -311,6 +312,8 @@ pub struct Options {
     pub jobs: usize,
     /// Maximum number of ranges of one file fetched at once (`--segments`, default `1`).
     pub segments: usize,
+    /// HTTP version policy (`--http-version`, default `1.1`).
+    pub http_version: HttpVersionPolicy,
     /// Digests from `--sha256`, one per URL of the batch in order.
     pub sha256: Vec<Sha256Digest>,
     /// Digest bound to the single URL these options are used for ([`Options::for_url`]).
@@ -614,6 +617,7 @@ impl Default for Options {
             max_redirect: DEFAULT_MAX_REDIRECT,
             jobs: 1,
             segments: 1,
+            http_version: HttpVersionPolicy::default(),
             sha256: Vec::new(),
             expected_sha256: None,
             user_headers: Vec::new(),
@@ -800,6 +804,7 @@ impl fmt::Debug for Options {
             .field("max_redirect", &self.max_redirect)
             .field("jobs", &self.jobs)
             .field("segments", &self.segments)
+            .field("http_version", &self.http_version)
             .field("sha256", &self.sha256)
             .field("expected_sha256", &self.expected_sha256)
             .field("user_headers", &self.user_headers)
@@ -977,6 +982,7 @@ pub enum ConfigOverride {
     MaxRedirect(usize),
     Jobs(usize),
     Segments(usize),
+    HttpVersion(HttpVersionPolicy),
     Header(Option<UserHeader>),
     UserAgent(String),
     Referer(Option<String>),
@@ -1148,6 +1154,7 @@ impl fmt::Debug for ConfigOverride {
             Self::MaxRedirect(v) => f.debug_tuple("MaxRedirect").field(v).finish(),
             Self::Jobs(v) => f.debug_tuple("Jobs").field(v).finish(),
             Self::Segments(v) => f.debug_tuple("Segments").field(v).finish(),
+            Self::HttpVersion(v) => f.debug_tuple("HttpVersion").field(v).finish(),
             Self::Header(v) => f.debug_tuple("Header").field(v).finish(),
             Self::UserAgent(v) => f.debug_tuple("UserAgent").field(v).finish(),
             Self::Referer(v) => f
@@ -1344,6 +1351,46 @@ pub fn resolve_home_dir(env: &EnvSnapshot, exe_dir: &Path) -> Option<PathBuf> {
 }
 
 impl Options {
+    /// Names the first option that only HTTP/1.1 can honor.
+    fn http1_only_option(&self) -> Option<&'static str> {
+        let hop_by_hop = self.user_headers.iter().any(|header| match header {
+            UserHeader::Set { name, value } => match name.as_str() {
+                "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding"
+                | "upgrade" => true,
+                "te" => !value.as_bytes().eq_ignore_ascii_case(b"trailers"),
+                _ => false,
+            },
+            UserHeader::Remove { .. } => false,
+        });
+        [
+            (hop_by_hop, "a connection-specific header"),
+            (!self.http_keep_alive, "--no-http-keep-alive"),
+            (self.warc_file.is_some(), "--warc-file"),
+        ]
+        .into_iter()
+        .find_map(|(applies, name)| applies.then_some(name))
+    }
+
+    fn check_http_version(&self) -> Result<(), RwgetError> {
+        match (self.http_version, self.http1_only_option()) {
+            (HttpVersionPolicy::Http2, Some(name)) => Err(RwgetError::new(
+                WgetExitCode::ParseError,
+                format!("rwget: --http-version=2 cannot be combined with {name}."),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Returns the version policy with `auto` limited to HTTP/1.1 where other options need it.
+    pub(crate) fn effective_http_version(&self) -> HttpVersionPolicy {
+        match self.http_version {
+            HttpVersionPolicy::Auto if self.http1_only_option().is_some() => {
+                HttpVersionPolicy::Http1
+            }
+            policy => policy,
+        }
+    }
+
     /// Returns the options for the URL at `index` of a batch, with its `--sha256` digest bound.
     pub(crate) fn for_url(&self, index: usize) -> Cow<'_, Self> {
         match self.sha256.get(index) {
@@ -1446,6 +1493,9 @@ pub fn parse_config_line(line: &str) -> Result<Option<ConfigOverride>, ConfigLin
         ),
         "segments" => ConfigOverride::Segments(
             parse_count(raw_name, val, MAX_SEGMENTS).map_err(ConfigLineError::InvalidValue)?,
+        ),
+        "httpversion" => ConfigOverride::HttpVersion(
+            parse_http_version(raw_name, val).map_err(ConfigLineError::InvalidValue)?,
         ),
         "maxredirect" => ConfigOverride::MaxRedirect(
             parse_wget_number(raw_name, val).map_err(ConfigLineError::InvalidValue)?,
@@ -1994,6 +2044,7 @@ struct BuilderState {
     max_redirect: usize,
     jobs: usize,
     segments: usize,
+    http_version: HttpVersionPolicy,
     sha256: Vec<Sha256Digest>,
     user_headers: Vec<UserHeader>,
     user_agent: Option<String>,
@@ -2166,6 +2217,7 @@ impl BuilderState {
             max_redirect: DEFAULT_MAX_REDIRECT,
             jobs: 1,
             segments: 1,
+            http_version: HttpVersionPolicy::default(),
             sha256: Vec::new(),
             user_headers: Vec::new(),
             user_agent: None,
@@ -2325,6 +2377,7 @@ impl BuilderState {
             ConfigOverride::MaxRedirect(v) => self.max_redirect = v,
             ConfigOverride::Jobs(v) => self.jobs = v,
             ConfigOverride::Segments(v) => self.segments = v,
+            ConfigOverride::HttpVersion(v) => self.http_version = v,
             ConfigOverride::Header(Some(h)) => self.user_headers.push(h),
             ConfigOverride::Header(None) => self.user_headers.clear(),
             ConfigOverride::UserAgent(v) => self.user_agent = Some(v),
@@ -2666,6 +2719,7 @@ impl BuilderState {
             max_redirect: self.max_redirect,
             jobs: self.jobs,
             segments: self.segments,
+            http_version: self.http_version,
             sha256: self.sha256,
             expected_sha256: None,
             user_headers: self.user_headers,
@@ -2912,6 +2966,7 @@ pub fn resolve(ctx: &RunContext) -> Result<ResolvedCommand, RwgetError> {
             CliAction::SetMaxRedirect(n) => state.max_redirect = n,
             CliAction::SetJobs(n) => state.jobs = n,
             CliAction::SetSegments(n) => state.segments = n,
+            CliAction::SetHttpVersion(v) => state.http_version = v,
             CliAction::AddSha256(digest) => state.sha256.push(digest),
             CliAction::AddHeader(Some(h)) => state.user_headers.push(h),
             CliAction::AddHeader(None) => state.user_headers.clear(),
@@ -3099,6 +3154,7 @@ pub fn resolve(ctx: &RunContext) -> Result<ResolvedCommand, RwgetError> {
     if !options.sha256.is_empty() {
         checksum::check_options(&options)?;
     }
+    options.check_http_version()?;
     Ok(ResolvedCommand::Download {
         options: Box::new(options),
         urls: parsed.urls,

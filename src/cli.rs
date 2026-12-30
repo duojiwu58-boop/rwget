@@ -25,6 +25,34 @@ use crate::error::{RwgetError, WgetExitCode};
 /// Highest accepted `--jobs` value.
 pub const MAX_JOBS: usize = 32;
 
+/// HTTP version selected with `--http-version`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HttpVersionPolicy {
+    /// `1.1`: never offer anything newer.
+    #[default]
+    Http1,
+    /// `auto`: let HTTPS servers choose HTTP/2 or HTTP/1.1.
+    Auto,
+    /// `2`: fail instead of falling back to HTTP/1.1.
+    Http2,
+}
+
+/// Parses `--http-version=1.1|auto|2` (case-insensitive).
+pub fn parse_http_version(
+    option_label: &str,
+    value: &str,
+) -> Result<HttpVersionPolicy, RwgetError> {
+    match value.to_ascii_lowercase().as_str() {
+        "1.1" => Ok(HttpVersionPolicy::Http1),
+        "auto" => Ok(HttpVersionPolicy::Auto),
+        "2" => Ok(HttpVersionPolicy::Http2),
+        _ => Err(RwgetError::new(
+            WgetExitCode::ParseError,
+            format!("rwget: {option_label}: Invalid HTTP version '{value}'; use 1.1, auto or 2."),
+        )),
+    }
+}
+
 /// Highest accepted `--segments` value.
 pub const MAX_SEGMENTS: usize = 16;
 
@@ -310,6 +338,8 @@ pub enum CliAction {
     SetJobs(usize),
     /// `--segments=N`
     SetSegments(usize),
+    /// `--http-version=1.1|auto|2`
+    SetHttpVersion(HttpVersionPolicy),
     /// `--sha256=HEX` (one per URL, in order)
     AddSha256(Sha256Digest),
     /// `--header=STRING` (`None` clears all previously configured headers)
@@ -609,6 +639,7 @@ impl fmt::Debug for CliAction {
             Self::SetMaxRedirect(v) => f.debug_tuple("SetMaxRedirect").field(v).finish(),
             Self::SetJobs(v) => f.debug_tuple("SetJobs").field(v).finish(),
             Self::SetSegments(v) => f.debug_tuple("SetSegments").field(v).finish(),
+            Self::SetHttpVersion(v) => f.debug_tuple("SetHttpVersion").field(v).finish(),
             Self::AddSha256(v) => f.debug_tuple("AddSha256").field(v).finish(),
             Self::AddHeader(v) => f.debug_tuple("AddHeader").field(v).finish(),
             Self::SetUserAgent(v) => f.debug_tuple("SetUserAgent").field(v).finish(),
@@ -2074,6 +2105,14 @@ fn parse_long_option(
                 "--segments",
                 &text,
                 MAX_SEGMENTS,
+            )?));
+        }
+        "http-version" => {
+            let val = take_required_long_value("http-version", attached_val, args, idx)?;
+            let text = os_to_utf8("--http-version", &val, false)?;
+            actions.push(CliAction::SetHttpVersion(parse_http_version(
+                "--http-version",
+                &text,
             )?));
         }
         "sha256" => {

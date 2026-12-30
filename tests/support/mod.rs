@@ -5,8 +5,12 @@
 pub mod concurrent_http;
 pub mod fixture;
 pub mod ftp;
+#[allow(dead_code)]
+pub mod h2_server;
 pub mod http;
 pub mod http_proxy;
 pub mod sandbox;
 pub mod sha256;
 pub mod socks5;
+#[allow(dead_code)]
+pub mod tls;

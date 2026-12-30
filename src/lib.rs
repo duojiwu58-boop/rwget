@@ -532,6 +532,7 @@ fn long_opt_takes_separate_value(name: &str) -> bool {
             | "max-redirect"
             | "jobs"
             | "segments"
+            | "http-version"
             | "sha256"
             | "header"
             | "user-agent"
@@ -757,6 +758,7 @@ HTTP, cookies, auth, scripting, compression, HSTS, and proxy:\n\
        --compression=TYPE          content compression: auto, gzip, or none (default none)\n\
        --max-redirect=NUMBER       maximum redirections allowed per page (default 20)\n\
        --no-cache                  disallow server-cached data\n\
+       --http-version=VERSION      1.1, auto (HTTPS may use HTTP/2) or 2 (default 1.1)\n\
        --no-http-keep-alive        disable HTTP keep-alive (persistent connections)\n\
        --ignore-length             ignore `Content-Length' header field\n\
        --method=HTTPMethod         use method \"HTTPMethod\" in the header\n\

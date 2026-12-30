@@ -23,13 +23,14 @@ use http::{HeaderMap, Method, StatusCode, Version};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
-use crate::cli::PreferFamily;
+use crate::cli::{HttpVersionPolicy, PreferFamily};
 use crate::config::Options;
 use crate::error::{ErrorDetail, RwgetError, WgetExitCode};
 use crate::proxy::ProxyRoute;
 use crate::retry::{cancelled_error, CancellationToken};
 use crate::tls::{
-    classify_reqwest_error, find_tls_verification_error, sanitize_error_detail, TlsConfig,
+    classify_required_http2_error, classify_reqwest_error, find_tls_verification_error,
+    sanitize_error_detail, TlsConfig,
 };
 
 /// Requests that may be waiting for or transferring a response at the same time, across all
@@ -165,6 +166,8 @@ pub struct TransportConfig {
     pub dns_cache: bool,
     /// IP family restrictions and preference (`-4`, `-6`, `--prefer-family`).
     pub ip_family: IpFamilyPolicy,
+    /// HTTP versions this client may use (`--http-version`).
+    pub http_version: HttpVersionPolicy,
 }
 
 impl Default for TransportConfig {
@@ -179,6 +182,7 @@ impl Default for TransportConfig {
             http_keep_alive: true,
             dns_cache: false,
             ip_family: IpFamilyPolicy::default(),
+            http_version: HttpVersionPolicy::default(),
         }
     }
 }
@@ -211,6 +215,7 @@ impl TransportConfig {
             http_keep_alive: options.http_keep_alive,
             dns_cache: options.dns_cache,
             ip_family,
+            http_version: options.effective_http_version(),
         })
     }
 
@@ -280,6 +285,7 @@ impl fmt::Debug for TransportConfig {
             .field("http_keep_alive", &self.http_keep_alive)
             .field("dns_cache", &self.dns_cache)
             .field("ip_family", &self.ip_family)
+            .field("http_version", &self.http_version)
             .field(
                 "dns_resolver",
                 &if self.dns_resolver.is_some() {
@@ -659,6 +665,14 @@ impl TransportClient {
             }
         }
 
+        let requires_http2 = self.config.http_version == HttpVersionPolicy::Http2;
+        if requires_http2 && request.url.scheme() != "https" {
+            return Err(RwgetError::new(
+                WgetExitCode::ProtocolError,
+                "rwget: --http-version=2 requires an https:// URL",
+            ));
+        }
+
         // Enforce `-4`/`-6` on IP literal targets when connecting directly (since Reqwest
         // bypasses `dns_resolver` for IP literals).
         if request.route == ProxyRoute::Direct {
@@ -692,10 +706,13 @@ impl TransportClient {
             req_builder = req_builder.body(body);
         }
 
-        let response = req_builder
-            .send()
-            .await
-            .map_err(|err| classify_reqwest_error(&err))?;
+        let response = req_builder.send().await.map_err(|err| {
+            if requires_http2 {
+                classify_required_http2_error(&err)
+            } else {
+                classify_reqwest_error(&err)
+            }
+        })?;
 
         Ok(TransportResponse {
             inner: response,
@@ -764,7 +781,10 @@ impl TransportClient {
             ip_family: self.config.ip_family,
         }));
 
-        builder = self.config.tls.apply_to_client_builder(builder)?;
+        builder = self
+            .config
+            .tls
+            .apply_to_client_builder(builder, self.config.http_version)?;
 
         builder.build().map_err(|err| {
             if let Some(detail) = find_tls_verification_error(&err) {
