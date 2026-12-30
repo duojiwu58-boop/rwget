@@ -7,7 +7,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
@@ -276,14 +276,35 @@ pub(crate) fn emit_progress_summary<E: Write>(
     }
 }
 
-/// Session state shared sequentially across URLs within a single `rwget` run
+/// Value shared by overlapping downloads on one thread. Guards are confined to synchronous
+/// code and never held across an `.await`.
+#[derive(Debug, Default)]
+pub struct Shared<T>(Arc<Mutex<T>>);
+
+impl<T> Shared<T> {
+    fn new(value: T) -> Self {
+        Self(Arc::new(Mutex::new(value)))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, T> {
+        self.0.lock().expect("lock shared session value")
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+/// Session state shared across URLs within a single `rwget` run
 /// (in-memory cookie jar, HSTS known-hosts cache, WARC writer, and quota byte counter).
 #[derive(Debug, Default)]
 pub struct SessionState {
     /// Active cookie jar (`None` when `--no-cookies` is set).
-    pub cookies: Option<CookieJar>,
+    pub cookies: Option<Shared<CookieJar>>,
     /// Active HSTS policy store (`None` when `--no-hsts` is set).
-    pub hsts: Option<HstsStore>,
+    pub hsts: Option<Shared<HstsStore>>,
     /// Resolved backing file path for HSTS persistence (written ONLY when dirty).
     pub hsts_path: Option<PathBuf>,
     /// Active WARC/1.0 archive writer (`None` when `--warc-file` is not set).
@@ -332,7 +353,7 @@ impl SessionState {
                     }
                 }
             }
-            Some(jar)
+            Some(Shared::new(jar))
         } else {
             None
         };
@@ -343,7 +364,7 @@ impl SessionState {
                 Some(p) => HstsStore::load_from_file(p),
                 None => HstsStore::new(),
             };
-            (Some(store), path)
+            (Some(Shared::new(store)), path)
         } else {
             (None, None)
         };
@@ -383,7 +404,8 @@ impl SessionState {
             if let (Some(jar), Some(raw_save)) = (&self.cookies, &options.save_cookies) {
                 let save_path = resolve_path_against_cwd(effective_cwd, raw_save);
                 if let Err(err) =
-                    jar.save_to_file_atomic(&save_path, options.keep_session_cookies, now)
+                    jar.lock()
+                        .save_to_file_atomic(&save_path, options.keep_session_cookies, now)
                 {
                     first_err = Some(err);
                 }
@@ -392,6 +414,7 @@ impl SessionState {
 
         if options.hsts {
             if let (Some(store), Some(hsts_path)) = (&self.hsts, &self.hsts_path) {
+                let store = store.lock();
                 if store.is_dirty() {
                     if let Err(err) = store.save_to_file_atomic(hsts_path, now) {
                         if first_err.is_none() {
@@ -1281,8 +1304,10 @@ where
         }
 
         // Apply HSTS upgrade BEFORE computing proxy route so upgraded `https://` uses `https_proxy`.
-        if let Some(hsts) = session.hsts.as_mut() {
-            if hsts.upgrade_url(current_url, controls.wall_clock.now())
+        if let Some(hsts) = session.hsts.as_ref() {
+            if hsts
+                .lock()
+                .upgrade_url(current_url, controls.wall_clock.now())
                 && options.verbosity == Verbosity::Verbose
             {
                 let _ = writeln!(stderr, "URL transformed to HTTPS due to an HSTS policy");
@@ -1385,8 +1410,9 @@ where
         // Attach matching cookies from session jar (honoring `--no-cookies` and user `--header`).
         if options.cookies && !user_touched_cookie && !req_headers.contains_key(COOKIE) {
             if let Some(jar) = session.cookies.as_ref() {
-                if let Some(cookie_hdr) =
-                    jar.cookie_header_for(current_url, controls.wall_clock.now())
+                if let Some(cookie_hdr) = jar
+                    .lock()
+                    .cookie_header_for(current_url, controls.wall_clock.now())
                 {
                     if let Ok(val) = HeaderValue::from_str(&cookie_hdr) {
                         req_headers.insert(COOKIE, val);
@@ -1499,15 +1525,16 @@ where
 
         // Store `Set-Cookie` headers on ALL HTTP responses (including 3xx & 401, matching Wget).
         if options.cookies {
-            if let Some(jar) = session.cookies.as_mut() {
-                jar.store_from_headers(current_url, response.headers(), now);
+            if let Some(jar) = session.cookies.as_ref() {
+                jar.lock()
+                    .store_from_headers(current_url, response.headers(), now);
             }
         }
 
         // Observe HSTS headers on valid verified HTTPS responses only.
         if options.hsts {
-            if let Some(hsts) = session.hsts.as_mut() {
-                hsts.observe_response(
+            if let Some(hsts) = session.hsts.as_ref() {
+                hsts.lock().observe_response(
                     current_url,
                     response.headers(),
                     options.check_certificate,
